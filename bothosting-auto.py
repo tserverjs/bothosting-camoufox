@@ -1531,6 +1531,22 @@ def handle_renewal(page, result: dict, before_subscription: dict = None):
         return
 
     renewal["detected"] = True
+    # 提示文案尽可能去掉按钮文字，只保留标题 / 说明
+    try:
+        banner_prompt = btn.evaluate(
+            """(el) => {
+                const b = el.closest('.banner');
+                if (!b) return '';
+                const c = b.cloneNode(true);
+                c.querySelectorAll('button, a').forEach((x) => x.remove());
+                return (c.innerText || c.textContent || '').replace(/\\s+/g, ' ').trim();
+            }"""
+        )
+        if banner_prompt:
+            renewal["prompt_text"] = str(banner_prompt)[:500]
+            prompt_text = renewal["prompt_text"]
+    except Exception:
+        pass
     print(f"🔄 检测到免费套餐续期提示：{prompt_text[:120] or '(banner)'}")
     shot(page, "05_renewal_prompt")
 
@@ -2073,11 +2089,18 @@ def format_wechat_message(result: dict, beijing_time_str: str) -> str:
     if renewal.get("detected"):
         if renewal.get("success"):
             lines.append("🔄 续期：检测到免费套餐续期提示 → 已点击「续期 4 天」→ ✅ 续期成功")
-            if renewal.get("before_due") or renewal.get("after_due"):
-                lines.append(
-                    f"   到期时间：{fmt_datetime_beijing(renewal.get('before_due'))} → "
-                    f"{fmt_datetime_beijing(renewal.get('after_due'))}"
-                )
+            before_due = renewal.get("before_due")
+            after_due = renewal.get("after_due")
+            if before_due and after_due:
+                if str(before_due) != str(after_due):
+                    lines.append(
+                        f"   到期时间：{fmt_datetime_beijing(before_due)} → "
+                        f"{fmt_datetime_beijing(after_due)}"
+                    )
+                else:
+                    lines.append(f"   到期时间：{fmt_datetime_beijing(after_due)}")
+            elif after_due or before_due:
+                lines.append(f"   到期时间：{fmt_datetime_beijing(after_due or before_due)}")
         elif renewal.get("error"):
             lines.append(f"🔄 续期：检测到续期提示，但 ❌ {renewal.get('error')}")
         else:
