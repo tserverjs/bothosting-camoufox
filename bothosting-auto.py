@@ -1562,11 +1562,36 @@ def wait_dialog_result(page, timeout: int = 90) -> tuple:
     return False, last_err or "续期请求超时（续期弹窗未关闭）"
 
 
+def capture_success_toast(page) -> str:
+    """捕获续期成功后页面上短暂出现的成功提示（toast / 横幅）。"""
+    try:
+        return page.evaluate(
+            """() => {
+                const sels = ['.toast', '[role="status"]', '.banner.info', '.banner.ok', '.alert.ok', '.swal2-popup'];
+                const re = /(renewed|rescued|已续期|已續期|续期成功|續期成功|套餐已恢复|方案已挽回|更新しました|延長|延장|продлено|prodlouženo|fornyet|förnyad|renovado|renouvelé|verlängert|yenilendi|gia hạn thêm|na-renew|បានបន្ត)/i;
+                for (const sel of sels) {
+                    for (const el of document.querySelectorAll(sel)) {
+                        const r = el.getBoundingClientRect();
+                        const cs = getComputedStyle(el);
+                        if (!r || r.width <= 0 || r.height <= 0 || cs.display === 'none' || cs.visibility === 'hidden') continue;
+                        const t = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+                        if (t && re.test(t)) return t.slice(0, 500);
+                    }
+                }
+                return '';
+            }"""
+        ) or ""
+    except Exception:
+        return ""
+
+
 def handle_renewal(page, result: dict, before_subscription: dict = None):
     """检测并执行免费套餐续期。结果写入 result['renewal']。"""
     renewal = {
         "detected": False,
         "prompt_text": "",
+        "prompt_before": "",
+        "prompt_after": "",
         "attempted": False,
         "success": False,
         "error": "",
@@ -1579,6 +1604,7 @@ def handle_renewal(page, result: dict, before_subscription: dict = None):
 
     btn, in_dialog, prompt_text = find_renew_trigger(page)
     renewal["prompt_text"] = prompt_text or ""
+    renewal["prompt_before"] = prompt_text or ""
     if btn is None:
         if prompt_text:
             renewal["detected"] = True
@@ -1604,6 +1630,7 @@ def handle_renewal(page, result: dict, before_subscription: dict = None):
         )
         if banner_prompt:
             renewal["prompt_text"] = str(banner_prompt)[:500]
+            renewal["prompt_before"] = renewal["prompt_text"]
             prompt_text = renewal["prompt_text"]
     except Exception:
         pass
@@ -1678,6 +1705,10 @@ def handle_renewal(page, result: dict, before_subscription: dict = None):
         renewal["message"] = "续期成功"
         print("✅ 续期成功（续期弹窗已关闭）")
         shot(page, "08_renew_success")
+        # 续期成功后页面可能短暂出现成功 toast；在刷新前先抓取
+        success_toast = capture_success_toast(page)
+        if success_toast:
+            renewal["prompt_after"] = success_toast
         # 等页面数据刷新，再读取最新到期时间
         page.wait_for_timeout(2500)
         try:
@@ -1696,7 +1727,24 @@ def handle_renewal(page, result: dict, before_subscription: dict = None):
             if new_status == "grace_period":
                 renewal["message"] += "，等待后端状态刷新"
         except Exception as e:
+            new_status = ""
             print(f"  ℹ️ 续期后读取套餐信息失败: {e}")
+
+        # 抓取“续期后页面提示”：通常是续期横幅消失 / 不再有续期提示
+        if not renewal.get("prompt_after"):
+            try:
+                btn_after, in_dialog_after, prompt_after = find_renew_trigger(page)
+                if prompt_after:
+                    renewal["prompt_after"] = prompt_after
+                elif btn_after is not None:
+                    renewal["prompt_after"] = "页面仍显示续期按钮（续期可能尚未生效）"
+                elif new_status == "grace_period":
+                    renewal["prompt_after"] = "页面仍处于宽限期"
+                else:
+                    renewal["prompt_after"] = "无续期提示（套餐已恢复正常）"
+            except Exception as e:
+                print(f"  ℹ️ 读取续期后页面提示失败: {e}")
+                renewal["prompt_after"] = "无续期提示（套餐已恢复正常）"
     else:
         renewal["error"] = err or "续期失败"
         renewal["message"] = f"续期失败：{renewal['error']}"
@@ -2125,6 +2173,12 @@ def format_wechat_message(result: dict, beijing_time_str: str) -> str:
         return "\n".join(lines)
 
     manual_renew_url = f"{SITE_URL}/dash/billings"
+    renewal = result.get("renewal") or {}
+    if renewal.get("prompt_before"):
+        lines.append("📢 续期前页面提示：")
+        lines.append(str(renewal["prompt_before"]))
+        lines.append("")
+
     sub = result.get("subscription") or {}
     tier = ""
     status = ""
@@ -2148,7 +2202,6 @@ def format_wechat_message(result: dict, beijing_time_str: str) -> str:
     else:
         lines.append("📦 账号套餐：未能读取（页面数据结构可能变化）")
 
-    renewal = result.get("renewal") or {}
     manual_link_shown = False
     if renewal.get("detected"):
         if renewal.get("success"):
@@ -2165,6 +2218,8 @@ def format_wechat_message(result: dict, beijing_time_str: str) -> str:
                     lines.append(f"   到期时间：{fmt_datetime_beijing(after_due)}")
             elif after_due or before_due:
                 lines.append(f"   到期时间：{fmt_datetime_beijing(after_due or before_due)}")
+            if renewal.get("prompt_after"):
+                lines.append(f"   📢 续期后页面提示：{renewal['prompt_after']}")
         elif renewal.get("error"):
             error_text = str(renewal.get("error"))
             lines.append(f"🔄 续期：检测到续期提示，但 ❌ {error_text}")
@@ -2185,8 +2240,6 @@ def format_wechat_message(result: dict, beijing_time_str: str) -> str:
                 f"⏰ 续期提醒：请在你自己浏览器中手动续期（续期后部署会自动恢复）：{manual_renew_url}"
             )
 
-    if renewal.get("prompt_text"):
-        lines.append(f"   页面提示：{renewal['prompt_text']}")
     lines.append("")
 
     deps = result.get("deployments") or []
