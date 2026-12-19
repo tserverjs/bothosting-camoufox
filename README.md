@@ -1,6 +1,12 @@
 # 🖥️ Bot-Hosting 自动续期与部署巡检（Camoufox 版）
 
-本项目参考 [tserverjs/obsdnhost-camoufox](https://github.com/tserverjs/obsdnhost-camoufox) 编写，使用 Python + [Camoufox](https://camoufox.com)（开源、免费、无需 license key 的反检测 Firefox 浏览器），自动完成 Bot-Hosting.net 的邮箱登录、Cloudflare Turnstile 验证、免费套餐续期、部署状态检查与启动，并通过企业微信机器人推送中文美化后的巡检结果。
+本项目参考 [tserverjs/obsdnhost-camoufox](https://github.com/tserverjs/obsdnhost-camoufox) 编写，使用 Python + [Camoufox](https://camoufox.com)（开源、免费、无需 license key 的反检测 Firefox 浏览器），自动完成 Bot-Hosting.net 的邮箱登录、Cloudflare Turnstile 验证、尝试免费套餐续期（站点拒绝时推送手动续期入口）、部署状态检查与启动，并通过企业微信机器人推送中文美化后的巡检结果。
+
+> ⚠️ **重要：Bot-Hosting.net 官方禁止脚本自动续期**。官方文档 [Renew the Free Plan](https://bot-hosting.net/docs/guides/renew-free-subscription) 明确要求免费套餐续期必须由本人在自己的浏览器里完成，脚本/工具会被拒绝并返回：
+>
+> `Automatic renewals are not allowed. Renew from your own browser.`（中文：不允许自动续期。请在你自己的浏览器中续期。）
+>
+> 本项目会按页面流程尝试续期，但**无法绕过该限制**。被拒绝时会在企业微信里推送原因和手动续期入口；免费套餐到期前 48 小时也会推送提醒。想免手动续期只能改用付费套餐。
 
 ## ✨ 功能流程
 
@@ -14,7 +20,7 @@
    [续期 4 天]
    ```
 
-   - 出现：点击「续期 4 天」打开续期弹窗 → 完成弹窗里的第二个 Turnstile → 再点击弹窗里的「续期 4 天」；
+   - 出现：点击「续期 4 天」打开续期弹窗 → 完成弹窗里的第二个 Turnstile → 再点击弹窗里的「续期 4 天」；若站点返回“不允许自动续期”，脚本会如实报告并推送手动续期入口；
    - 未出现：跳过续期，继续检查部署。
 
 4. 读取 Dashboard 部署列表（名称、状态、运行时长、备份、内存、CPU、存储等），并调用站点前端同款接口读取实时状态：
@@ -155,14 +161,14 @@ python bothosting-auto.py --check-ffmpeg
 ## ⚠️ 注意事项
 
 1. **Cloudflare Turnstile** 与站点风控：Camoufox 会尽量通过验证，但 Cloudflare 策略随时可能调整；如果失败，可在本地有显示器环境（`HEADLESS=false`）观察并调整选择器 / 等待时间。
-2. **自动续期可能被站点拒绝**：前端明确处理了错误码 `RENEW_AUTOMATED`，文案类似：
+2. **自动续期会被站点拒绝（官方政策）**：Bot-Hosting.net 官方文档明确说明免费套餐续期必须来自本人的浏览器，脚本自动续期会返回 `RENEW_AUTOMATED`：
 
    ```text
    Automatic renewals are not allowed. Renew from your own browser.
    不允许自动续期。请在你自己的浏览器中续期。
    ```
 
-   遇到这种情况脚本会在推送中报告「续期失败」并保留错误原文，需要手动打开浏览器续期。
+   这不是 Camoufox 风控或脚本 bug，无法通过修改代码/浏览器绕过。本项目的处理方式是：推送失败原因、附上手动续期入口 `https://bot-hosting.net/dash/billings`，并在免费套餐到期前 48 小时提前提醒。需要全自动续期只能使用付费套餐。[官方说明](https://bot-hosting.net/docs/guides/renew-free-subscription)
 3. **已停用的部署**：站点逻辑里 `lifecycleState === "suspended"` 时电源按钮会被禁用/隐藏；续期成功后通常会由后端自动恢复。脚本仍会按你的要求进入详情页寻找 Start 按钮，找不到时会在推送里说明。
 4. 请遵守 Bot-Hosting.net 的服务条款与合理使用限制，不要高频运行或滥用自动化。默认每天一次即可覆盖免费套餐 4 天续期窗口。
 5. 页面结构可能随站点更新变化。主要选择器 / 接口集中在 `bothosting-auto.py` 的 `SCRAPE_DASHBOARD_JS`、`find_renew_trigger`、`find_start_button` 中，便于后续维护。

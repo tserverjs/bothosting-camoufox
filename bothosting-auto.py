@@ -234,26 +234,58 @@ def body_text(page) -> str:
             return ""
 
 
-def fmt_datetime_beijing(value) -> str:
-    """把 ISO 时间 / 数字时间戳格式化为北京时间字符串。"""
+def parse_datetime_utc(value):
+    """把 ISO 时间 / 数字时间戳转成带 UTC 时区的 datetime。"""
     if value is None or value == "":
-        return "-"
+        return None
     try:
         if isinstance(value, (int, float)):
             sec = float(value)
             if sec > 1e12:  # 毫秒
                 sec /= 1000.0
-            dt = datetime.fromtimestamp(sec, tz=timezone.utc)
-        else:
-            s = str(value).strip()
-            if s.endswith("Z"):
-                s = s[:-1] + "+00:00"
-            dt = datetime.fromisoformat(s)
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M")
+            return datetime.fromtimestamp(sec, tz=timezone.utc)
+        s = str(value).strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
     except Exception:
-        return str(value)
+        return None
+
+
+def hours_until(value):
+    """距离指定时间还有多少小时（负数表示已过期）；解析失败返回 None。"""
+    dt = parse_datetime_utc(value)
+    if dt is None:
+        return None
+    return (dt - datetime.now(timezone.utc)).total_seconds() / 3600.0
+
+
+def is_auto_renew_blocked(text: str) -> bool:
+    """识别站点“不允许自动续期 / Automatic renewals are not allowed”的提示。"""
+    if not text:
+        return False
+    return bool(
+        re.search(
+            r"automatic renew|auto[ -]?renew|自动续期|自動續期|不允许自动|不允許自動|"
+            r"automatisch.*verleng|automatische.*verl|renouvel.*automat|"
+            r"renovaci[oó]n.*autom|renov.*autom|rinnovi automatici|automatyczne odnawianie|"
+            r"продление.*автомат|автоматическ|자동 갱신|otomatik yenileme|"
+            r"gia hạn tự động|อัตโนมัติ|automatisk|自動更新",
+            text,
+            re.I,
+        )
+    )
+
+
+def fmt_datetime_beijing(value) -> str:
+    """把 ISO 时间 / 数字时间戳格式化为北京时间字符串。"""
+    dt = parse_datetime_utc(value)
+    if dt is None:
+        return "-" if value is None or value == "" else str(value)
+    return dt.astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M")
 
 
 def fmt_bytes(n) -> str:
@@ -2092,17 +2124,20 @@ def format_wechat_message(result: dict, beijing_time_str: str) -> str:
         lines.append("")
         return "\n".join(lines)
 
+    manual_renew_url = f"{SITE_URL}/dash/billings"
     sub = result.get("subscription") or {}
+    tier = ""
+    status = ""
     if sub:
-        tier = sub.get("accountTier") or sub.get("tier") or "-"
-        status = sub.get("status") or "-"
+        tier = str(sub.get("accountTier") or sub.get("tier") or "-")
+        status = str(sub.get("status") or "-")
         status_zh = {
             "active": "正常",
             "grace_period": "宽限期（需要续期）",
             "pending_cancellation": "待取消",
             "past_due": "已逾期",
             "canceled": "已取消",
-        }.get(str(status), str(status))
+        }.get(status, status)
         lines.append(f"📦 账号套餐：{tier}（状态：{status_zh}）")
         if sub.get("freeRenewalDueAt"):
             lines.append(f"📅 免费续期截止：{fmt_datetime_beijing(sub.get('freeRenewalDueAt'))}（北京时间）")
@@ -2114,6 +2149,7 @@ def format_wechat_message(result: dict, beijing_time_str: str) -> str:
         lines.append("📦 账号套餐：未能读取（页面数据结构可能变化）")
 
     renewal = result.get("renewal") or {}
+    manual_link_shown = False
     if renewal.get("detected"):
         if renewal.get("success"):
             lines.append("🔄 续期：检测到免费套餐续期提示 → 已点击「续期 4 天」→ ✅ 续期成功")
@@ -2130,11 +2166,24 @@ def format_wechat_message(result: dict, beijing_time_str: str) -> str:
             elif after_due or before_due:
                 lines.append(f"   到期时间：{fmt_datetime_beijing(after_due or before_due)}")
         elif renewal.get("error"):
-            lines.append(f"🔄 续期：检测到续期提示，但 ❌ {renewal.get('error')}")
+            error_text = str(renewal.get("error"))
+            lines.append(f"🔄 续期：检测到续期提示，但 ❌ {error_text}")
+            if is_auto_renew_blocked(error_text):
+                lines.append("   ⚠️ 站点明确禁止脚本自动续期，请在你自己浏览器中手动续期；续期后部署会自动恢复。")
+            lines.append(f"   🔗 手动续期入口：{manual_renew_url}")
+            manual_link_shown = True
         else:
             lines.append("🔄 续期：检测到续期提示（未执行）")
     else:
         lines.append("🔄 续期：未检测到「续期 4 天」提示，跳过续期")
+
+    # 自动续期不可用时，尽量在免费套餐到期前提醒；宽限期内也提醒手动续期
+    if tier.lower() == "free" and not renewal.get("success") and not manual_link_shown:
+        due_hours = hours_until(sub.get("freeRenewalDueAt")) if sub else None
+        if status == "grace_period" or (due_hours is not None and due_hours <= 48):
+            lines.append(
+                f"⏰ 续期提醒：请在你自己浏览器中手动续期（续期后部署会自动恢复）：{manual_renew_url}"
+            )
 
     if renewal.get("prompt_text"):
         lines.append(f"   页面提示：{renewal['prompt_text']}")
