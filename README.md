@@ -1,0 +1,176 @@
+# 🖥️ Bot-Hosting 自动续期与部署巡检（Camoufox 版）
+
+本项目参考 [tserverjs/obsdnhost-camoufox](https://github.com/tserverjs/obsdnhost-camoufox) 编写，使用 Python + [Camoufox](https://camoufox.com)（开源、免费、无需 license key 的反检测 Firefox 浏览器），自动完成 Bot-Hosting.net 的邮箱登录、Cloudflare Turnstile 验证、免费套餐续期、部署状态检查与启动，并通过企业微信机器人推送中文美化后的巡检结果。
+
+## ✨ 功能流程
+
+1. 打开 <https://bot-hosting.net/login>，输入邮箱后点击 **Continue with email**；
+2. 在 Password 输入框输入密码，处理登录页的 Cloudflare Turnstile，点击 **Sign in** 登录；
+3. 登录后进入 Dashboard，检查是否出现免费套餐续期提示，例如：
+
+   ```text
+   你的免费套餐需要续期。
+   你的部署已停用。请在 12月22日 前续费以重新启动，否则它们将被删除。
+   [续期 4 天]
+   ```
+
+   - 出现：点击「续期 4 天」打开续期弹窗 → 完成弹窗里的第二个 Turnstile → 再点击弹窗里的「续期 4 天」；
+   - 未出现：跳过续期，继续检查部署。
+
+4. 读取 Dashboard 部署列表（名称、状态、运行时长、备份、内存、CPU、存储等），并调用站点前端同款接口读取实时状态：
+
+   - `GET /api/deployments/{id}/resources`：实时运行状态与资源占用；
+   - `/dash/__data.json` / `/dash/deployments/{id}/__data.json`：SvelteKit 页面数据（`lifecycleState` 等）。
+
+   对状态不是「运行中 / 启动中」的部署（尤其是「已停用」），点击服务器名称进入详情页，寻找并点击 **Start / 启动** 按钮：
+
+   - 启动后轮询最新状态；
+   - 如果部署处于 `suspended`（已停用），详情页通常不会提供可用的 Start 按钮，需要先续期恢复，脚本会在推送里如实说明。
+
+5. 将服务器状态信息中文美化后，以 **txt 文本** 发送到企业微信机器人（超过单条 2048 字节会自动分片），同时保存：
+
+   ```text
+   screenshots/bothosting_result.txt
+   screenshots/bothosting_result.json
+   ```
+
+   并由 GitHub Actions 作为 Artifact 上传（截图 + txt/json + 可选录屏）。
+
+> 页面语言跟随浏览器 locale（默认 `zh-CN`）。脚本主要依赖 DOM 结构、SvelteKit 数据接口和站点的 `state / lifecycleState` 字段，按钮匹配内置了多语言文案兜底，不依赖某一门语言的固定文字。
+
+## 📁 文件说明
+
+| 文件 | 说明 |
+| --- | --- |
+| `bothosting-auto.py` | 主脚本：登录、Turnstile、续期、部署巡检、企业微信推送 |
+| `.github/workflows/bothosting.yml` | GitHub Actions 工作流（每天北京时间 10:00 + 手动触发） |
+| `requirements.txt` | Python 依赖（固定 `camoufox[geoip]==0.5.9`） |
+| `setup_secrets.py` | 用 GitHub API 一键写入 Actions Secrets（需 `GITHUB_TOKEN` 与 `pynacl`） |
+| `trigger_workflows.py` | 外部 cron / 手动调用 `workflow_dispatch` 触发工作流 |
+| `.gitignore` | 忽略截图、录屏、缓存等 |
+
+## 🔐 配置 Secrets
+
+在仓库 **Settings → Secrets and variables → Actions** 添加：
+
+| Secret | 必填 | 说明 |
+| --- | --- | --- |
+| `BOTHOSTING_USER` | ✅ | Bot-Hosting.net 登录邮箱 |
+| `BOTHOSTING_PASS` | ✅ | 登录密码 |
+| `WECHAT_WEBHOOK_KEY` | 推荐 | 企业微信机器人 Webhook 的 `key` 参数（不是完整 URL） |
+| `GOST_PROXY` | 可选 | GOST 代理（如 `socks5://user:pass@host:port`），不配置则直连 |
+
+可选仓库变量（**Settings → Secrets and variables → Actions → Variables**）：
+
+| Variable | 默认 | 说明 |
+| --- | --- | --- |
+| `CAMOUFOX_LOCALE` | `zh-CN` | 浏览器语言，如 `zh-CN` / `en-US` |
+| `ENABLE_VIDEO` | `true` | 设为 `false` 可关闭录屏，节省时间 |
+
+也可以用脚本批量写入（本机需 `pip install pynacl requests`）：
+
+```bash
+export GITHUB_TOKEN=ghp_xxx            # 需要 repo 权限
+export BOTHOSTING_USER='you@example.com'
+export BOTHOSTING_PASS='your-password'
+export WECHAT_WEBHOOK_KEY='xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx'   # 可留空
+python setup_secrets.py                # 默认写入 tserverjs/bothosting-camoufox
+```
+
+## 🚀 触发方式
+
+- **手动运行**：仓库 **Actions → 🖥️ Bot-Hosting 自动续期与部署巡检（Camoufox）→ Run workflow**
+- **定时运行**：默认每天 UTC 02:00（北京时间 10:00）执行一次。
+- **外部定时补跑**（解决 GitHub schedule 漂移）：
+
+  ```bash
+  export GITHUB_TOKEN=ghp_xxx
+  python trigger_workflows.py
+  ```
+
+  cron 示例：
+
+  ```cron
+  0 10 * * * cd /path/to/bothosting-camoufox && /usr/bin/python3 trigger_workflows.py >> /var/log/bothosting-trigger.log 2>&1
+  ```
+
+## 💻 本地运行
+
+```bash
+pip install -r requirements.txt
+python -m camoufox fetch
+# 可选：python -m playwright install-deps firefox
+export BOTHOSTING_USER='you@example.com'
+export BOTHOSTING_PASS='your-password'
+export WECHAT_WEBHOOK_KEY='xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx'   # 可留空
+# Linux 可用 HEADLESS=virtual；macOS/Windows 本地没有 Xvfb，默认自动使用 true
+# 本地有显示器时可设为 false 观察操作
+export HEADLESS=true
+python bothosting-auto.py
+```
+
+只检查录屏 ffmpeg 是否可用：
+
+```bash
+python bothosting-auto.py --check-ffmpeg
+```
+
+## 🧩 实现要点
+
+- **登录**：`#email` → 邮箱表单提交按钮（Continue with email）→ `#ea-password` → 登录表单里的 Turnstile → 登录表单的 `button[type=submit]`（Sign in）。成功后站点会跳转到 `/dash`。
+- **Turnstile**：登录页和续期弹窗各有一个独立的 Turnstile。脚本通过隐藏 `cf-turnstile-response` input、`window.turnstile.getResponse()` 与 `page.frames` 匹配 `cf-chl-widget-*` frame，自动点击/等待验证通过。
+- **续期**：Dashboard 在免费套餐处于宽限期时会渲染续期提示与「续期 4 天」按钮。点击后弹出 `#renew-dialog`；弹窗内再次通过 Turnstile 后点击主按钮，前端实际调用：
+
+  ```http
+  POST /api/billing/renew-free
+  Content-Type: application/json
+
+  {"turnstileToken": "..."}
+  ```
+
+  成功时弹窗关闭；失败时弹窗内显示错误原文，脚本会记录到推送中。
+- **部署状态**：
+  - 优先使用 `/api/deployments/{id}/resources` 返回的 `state`（`running` / `starting` / `stopping` / `installing` / `stopped`）和页面数据里的 `lifecycleState`（`suspended` 等）；
+  - 资源用量、运行时长（毫秒）等也来自该接口；
+  - 对非运行中的部署，进入 `/dash/deployments/{id}`，在 `.dep-head .pgroup` 里查找可点击的启动按钮并点击；点击后轮询状态直到变为 `starting` / `running` 或超时。
+- **企业微信**：文本消息 content 上限 2048 字节，脚本按 UTF-8 字节数在换行处切分后逐条发送。
+- **失败可观测**：关键步骤截图到 `screenshots/`；看门狗在超过 `WATCHDOG_SECONDS` 时强制中止并给企微发送超时告警。
+
+## ⚠️ 注意事项
+
+1. **Cloudflare Turnstile** 与站点风控：Camoufox 会尽量通过验证，但 Cloudflare 策略随时可能调整；如果失败，可在本地有显示器环境（`HEADLESS=false`）观察并调整选择器 / 等待时间。
+2. **自动续期可能被站点拒绝**：前端明确处理了错误码 `RENEW_AUTOMATED`，文案类似：
+
+   ```text
+   Automatic renewals are not allowed. Renew from your own browser.
+   不允许自动续期。请在你自己的浏览器中续期。
+   ```
+
+   遇到这种情况脚本会在推送中报告「续期失败」并保留错误原文，需要手动打开浏览器续期。
+3. **已停用的部署**：站点逻辑里 `lifecycleState === "suspended"` 时电源按钮会被禁用/隐藏；续期成功后通常会由后端自动恢复。脚本仍会按你的要求进入详情页寻找 Start 按钮，找不到时会在推送里说明。
+4. 请遵守 Bot-Hosting.net 的服务条款与合理使用限制，不要高频运行或滥用自动化。默认每天一次即可覆盖免费套餐 4 天续期窗口。
+5. 页面结构可能随站点更新变化。主要选择器 / 接口集中在 `bothosting-auto.py` 的 `SCRAPE_DASHBOARD_JS`、`find_renew_trigger`、`find_start_button` 中，便于后续维护。
+
+## 🧪 推送示例
+
+```text
+🖥️ Bot-Hosting.net 自动巡检报告
+⏰ 检查时间：2026-12-19 10:00:00（北京时间）
+
+📦 账号套餐：free（状态：宽限期（需要续期））
+📅 免费续期截止：2026-12-22 10:00（北京时间）
+🔄 续期：检测到免费套餐续期提示 → 已点击「续期 4 天」→ ✅ 续期成功
+   到期时间：2026-12-18 10:00 → 2026-12-22 10:00
+
+🖥️ 部署状态（共 1 个）：
+
+1. jjboomweb
+   类型：Python, jjboom's Workspace
+   状态：运行中 🟢
+   运行时长：2 天 3 小时
+   最近备份：4 天前
+   内存：0 MB / 256 MB
+   CPU：0% / 15%
+   存储：3 MB / 512 MB
+   操作：✅ 部署正在运行，状态正常
+```
