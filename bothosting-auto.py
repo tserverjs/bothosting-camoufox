@@ -1220,10 +1220,19 @@ def ensure_turnstile_passed(page, timeout: int = 60, scope: str = "") -> bool:
 
 # ==================== 登录流程 ====================
 def visible_login_error(page) -> str:
+    """
+    只读取登录表单里的错误提示（p.alert[role=alert]）。
+
+    注意：不要用全页 [role="alert"]！登录成功跳到 Dashboard 后，免费套餐续期横幅
+    同样是 role="alert"，页面跳转瞬间会被误判成“登录失败”，并把续期横幅当错误发给企微。
+    """
     try:
         return page.evaluate(
             """() => {
-                const els = Array.from(document.querySelectorAll('p.alert[role="alert"], .alert[role="alert"], [role="alert"]'));
+                const pwd = document.querySelector('#ea-password');
+                const form = pwd ? pwd.closest('form') : null;
+                const scope = form || document;
+                const els = Array.from(scope.querySelectorAll('p.alert[role="alert"], .alert[role="alert"]'));
                 for (const el of els) {
                     const r = el.getBoundingClientRect();
                     const cs = getComputedStyle(el);
@@ -1236,6 +1245,21 @@ def visible_login_error(page) -> str:
         ) or ""
     except Exception:
         return ""
+
+
+def dashboard_markers_present(page) -> bool:
+    """页面是否已经渲染出 Dashboard 的部署区块（不依赖 URL，规避跳转瞬间的竞态）。"""
+    try:
+        dep_heading = page.locator("#dep")
+        if dep_heading.count() > 0 and dep_heading.first.is_visible():
+            return True
+        if page.locator("table.ptable.rows.deps tbody tr").count() > 0:
+            return True
+        if page.locator(".empty-note").count() > 0:
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def wait_login_form_ready(page, timeout: int = 60) -> bool:
@@ -1355,8 +1379,8 @@ def login(page) -> tuple:
                 if "/login/2fa" in path or path.endswith("/2fa"):
                     shot(page, "04_login_2fa")
                     return False, "账号启用了两步验证（2FA），脚本暂不支持，请手动处理"
-                if "/login" not in path and page.url:
-                    # 登录成功，等待跳转后的页面稳定
+                if "/login" not in path and page.url or dashboard_markers_present(page):
+                    # 登录成功（URL 已离开 /login，或页面已经渲染出 Dashboard 内容）
                     try:
                         page.wait_for_load_state("domcontentloaded", timeout=15000)
                     except Exception:
@@ -1366,9 +1390,13 @@ def login(page) -> tuple:
                     return True, ""
                 err = visible_login_error(page)
                 if err:
-                    last_err = err
-                    # 明确错误（如密码错误）无需等到 45s 超时，稍等确认仍停留即可返回
+                    # 确认仍是登录页再判定失败；若已跳转 Dashboard，则按登录成功处理
                     page.wait_for_timeout(800)
+                    path_after = urlparse(page.url).path or ""
+                    if "/login" not in path_after and page.url or dashboard_markers_present(page):
+                        continue
+                    last_err = err
+                    # 明确错误（如密码错误）无需等到 45s 超时
                     break
             except Exception:
                 pass
