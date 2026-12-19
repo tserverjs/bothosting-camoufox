@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: read
+  contents: write      # 需要向 GitHub Release 上传 webm 录屏（非 zip）
 
 jobs:
   monitor:
@@ -162,11 +162,44 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: 🎬 上传操作录屏
+      - name: 🎬 上传 webm 录屏到 Release（直接下载，非 zip）
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: bothosting-video-${{ github.run_id }}-${{ github.run_attempt }}
-          path: "videos/*.webm"
-          if-no-files-found: ignore   # 录屏降级关闭时不报错
-          retention-days: 7
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: recording-latest
+        run: |
+          VIDEO_FILE="videos/bothosting-auto.webm"
+          if [ ! -f "$VIDEO_FILE" ]; then
+            # 兜底：脚本重命名失败时，取本次最新生成的 webm 并复制为固定文件名
+            SRC="$(ls -t videos/*.webm 2>/dev/null | head -n 1 || true)"
+            if [ -n "$SRC" ]; then
+              cp "$SRC" "$VIDEO_FILE"
+            else
+              echo "ℹ️ 本次未生成录屏，跳过 Release 上传"
+              exit 0
+            fi
+          fi
+
+          # GitHub Actions 的 artifact 下载时一定会被打包成 zip；
+          # 把 webm 作为 Release 附件上传后，可以直接下载/播放原始 webm 文件。
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "ℹ️ Release ${RELEASE_TAG} 已存在，覆盖本次录屏附件"
+          else
+            gh release create "$RELEASE_TAG" \
+              --title "🎬 Bot-Hosting 最近一次巡检录屏" \
+              --notes "由 GitHub Actions 自动更新：每次运行覆盖此附件，直接下载即为 webm 文件（非 zip 压缩包）。" \
+              --prerelease \
+              || echo "::warning title=录屏 Release::创建 Release 失败（请确认 Actions 具有 contents: write 权限）"
+          fi
+
+          if gh release upload "$RELEASE_TAG" "$VIDEO_FILE" --clobber; then
+            URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/bothosting-auto.webm"
+            echo "✅ 录屏已上传，直接下载地址：${URL}"
+            {
+              echo "### 🎬 本次运行录屏"
+              echo ""
+              echo "直接下载（webm，非 zip）：${URL}"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning title=录屏 Release::上传 webm 失败（请确认 Actions 具有 contents: write 权限）"
+          fi

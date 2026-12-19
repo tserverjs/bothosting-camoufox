@@ -34,7 +34,7 @@
    screenshots/bothosting_result.json
    ```
 
-   并由 GitHub Actions 作为 Artifact 上传（截图 + txt/json + 可选录屏）。
+   并由 GitHub Actions 作为 Artifact 上传（截图 + txt/json）。录屏（如有）单独上传到 GitHub Release，直接得到 webm 文件，不再打包成 zip。
 
 > 页面语言跟随浏览器 locale（默认 `zh-CN`）。脚本主要依赖 DOM 结构、SvelteKit 数据接口和站点的 `state / lifecycleState` 字段，按钮匹配内置了多语言文案兜底，不依赖某一门语言的固定文字。
 
@@ -93,6 +93,22 @@ python setup_secrets.py                # 默认写入 tserverjs/bothosting-camou
   ```cron
   0 10 * * * cd /path/to/bothosting-camoufox && /usr/bin/python3 trigger_workflows.py >> /var/log/bothosting-trigger.log 2>&1
   ```
+
+## 🎬 录屏视频（webm 直链，非 zip）
+
+GitHub Actions 的 **Artifact 下载时一定会被打包成 zip**（即使里面只有一个 `.webm`）。为了能直接拿到/播放 webm，工作流会把录屏作为 **GitHub Release 附件** 上传到固定标签 `recording-latest`：
+
+```text
+https://github.com/tserverjs/bothosting-camoufox/releases/download/recording-latest/bothosting-auto.webm
+```
+
+- 每次运行都会用本次录屏覆盖这个附件（`--clobber`），链接保持不变；
+- 直接下载就是 `.webm`，不是压缩包；
+- 运行日志的 **Summary** 页面也会显示本次的直链；
+- 截图和结果 txt/json 仍通过 Artifact 上传（它们是文本/图片，zip 影响不大）。
+
+> 上传 Release 需要 `GITHUB_TOKEN` 有写权限。工作流已声明 `permissions: contents: write`。
+> 如果运行日志出现 `录屏 Release` 警告，请到仓库 **Settings → Actions → General → Workflow permissions** 确认允许 **Read and write permissions**（或为该仓库的 Actions 授予写权限）。
 
 ## 💻 本地运行
 
