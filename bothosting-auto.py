@@ -47,6 +47,7 @@ except ImportError:  # 便于在没有安装 Camoufox 的环境里做语法 / �
 SITE_URL = os.getenv("BOTHOSTING_SITE_URL", "https://bot-hosting.net").rstrip("/")
 LOGIN_URL = os.getenv("BOTHOSTING_LOGIN_URL", f"{SITE_URL}/login")
 DASHBOARD_URL = os.getenv("BOTHOSTING_DASHBOARD_URL", f"{SITE_URL}/dash")
+BILLING_URL = os.getenv("BOTHOSTING_BILLING_URL", f"{SITE_URL}/dash/billings")
 
 ACCOUNT_USER = (
     os.getenv("BOTHOSTING_USER", "") or os.getenv("BOTHOSTING_EMAIL", "")
@@ -763,6 +764,108 @@ def collect_dashboard(page) -> dict:
 
     result["deployments"] = merged
     return result
+
+
+# ==================== Billing 页面续期按钮 ====================
+def looks_like_free_extend_label(text: str) -> bool:
+    """识别 Billing 页免费套餐的「Extend your Free plan by 4 days」按钮文案（多语言）。"""
+    t = norm_label(text)
+    if not t or len(t) > 160 or "4" not in t:
+        return False
+    if not re.search(
+        r"free|免费|免費|مجان|gratuit|kostenlos|gratis|бесплат|무료|ฟรี|miễn phí|ឥតគិតថ្លៃ|ücretsiz",
+        t,
+        re.I,
+    ):
+        return False
+    return bool(
+        re.search(
+            r"extend|prolong|verläng|verleng|延長|延长|연장|延命|prodluž|forlæng|förläng|"
+            r"forleng|palawakin|បន្ត|uzat|продл|продовж|gia hạn|ขยาย|更新|مدّد|مدد|"
+            r"ampl[ií]|estend|estenda|rinnov|rinnova|renew",
+            t,
+            re.I,
+        )
+    )
+
+
+def capture_billing_button_state(page) -> dict:
+    """
+    从 Billing 页面 DOM 读取免费套餐续期按钮的当前状态：
+      - 已解锁：按钮可点击，文案类似 “Extend your Free plan by 4 days”
+      - 冷却中：按钮禁用，文案类似 “Renewal cooldown 12:34:56” / “12:34:56 后可续期”
+    返回 {found, enabled, label, title, kind}。
+    """
+    state = {"found": False, "enabled": False, "label": "", "title": "", "kind": "unknown"}
+    try:
+        btns = page.locator("button")
+        count = min(btns.count(), 300)
+    except Exception:
+        return state
+
+    cooldown = None
+    for i in range(count):
+        try:
+            btn = btns.nth(i)
+            if not btn.is_visible():
+                continue
+            label = normalize_text(btn.inner_text(timeout=800))
+            title = normalize_text(btn.get_attribute("title") or "")
+            cls = btn.get_attribute("class") or ""
+            enabled = btn.is_enabled()
+            combined = f"{label} {title}"
+            if looks_like_free_extend_label(combined):
+                return {
+                    "found": True,
+                    "enabled": bool(enabled),
+                    "label": label or title,
+                    "title": title,
+                    "kind": "open" if enabled else "locked",
+                }
+            # 冷却中的按钮：禁用 + 主按钮 + 文案里有倒计时（HH:MM 或 HH:MM:SS）
+            if not enabled and "btn-primary" in cls and re.search(r"\b\d{1,3}:\d{2}(?::\d{2})?\b", label):
+                if cooldown is None:
+                    cooldown = {
+                        "found": True,
+                        "enabled": False,
+                        "label": label or title,
+                        "title": title,
+                        "kind": "cooldown",
+                    }
+        except Exception:
+            continue
+    return cooldown or state
+
+
+def open_billing_page(page, timeout: int = 30) -> bool:
+    print(f"💳 打开 Billing 页面: {BILLING_URL}")
+    try:
+        page.goto(BILLING_URL, wait_until="domcontentloaded", timeout=60000)
+    except Exception as e:
+        print(f"  ⚠️ 打开 Billing 页面异常: {e}")
+        return False
+    page.wait_for_timeout(1500)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            if "/login" in (urlparse(page.url).path or ""):
+                return False
+            if capture_billing_button_state(page).get("found"):
+                return True
+        except Exception:
+            pass
+        page.wait_for_timeout(500)
+    return False
+
+
+def collect_billing(page) -> dict:
+    decoded = fetch_sveltekit_data(page, "/dash/billings")
+    sub = find_subscription(decoded) if decoded.get("ok") else None
+    return {
+        "subscription": sub,
+        "button": capture_billing_button_state(page),
+        "data": decoded,
+    }
 
 
 # ==================== 恢复被引用的基础工具（录屏 / 点击特效 / 企微） ====================
@@ -1518,6 +1621,23 @@ def find_renew_trigger(page):
     except Exception:
         pass
 
+    # 4) Billing 页面：免费套餐的「Extend your Free plan by 4 days」按钮
+    try:
+        btns = page.locator("button")
+        for i in range(min(btns.count(), 300)):
+            btn = btns.nth(i)
+            try:
+                if not btn.is_visible() or not btn.is_enabled():
+                    continue
+                label = normalize_text(btn.inner_text())
+                title = normalize_text(btn.get_attribute("title") or "")
+                if looks_like_free_extend_label(f"{label} {title}"):
+                    return btn, False, label or title
+            except Exception:
+                continue
+    except Exception:
+        pass
+
     return None, False, prompt_text
 
 
@@ -1585,26 +1705,53 @@ def capture_success_toast(page) -> str:
         return ""
 
 
-def handle_renewal(page, result: dict, before_subscription: dict = None):
-    """检测并执行免费套餐续期。结果写入 result['renewal']。"""
-    renewal = {
-        "detected": False,
-        "prompt_text": "",
-        "prompt_before": "",
-        "prompt_after": "",
-        "attempted": False,
-        "success": False,
-        "error": "",
-        "message": "",
-        "before_due": (before_subscription or {}).get("freeRenewalDueAt"),
-        "after_due": None,
-        "dialog_text": "",
-    }
-    result["renewal"] = renewal
+def handle_renewal(
+    page,
+    result: dict,
+    before_subscription: dict = None,
+    reset: bool = True,
+    source: str = "dashboard",
+):
+    """检测并执行免费套餐续期。结果写入 result['renewal']。
+
+    reset=False 用于从 Billing 页面二次检查时复用已有续期信息（保留续期前提示）。
+    """
+    existing = result.get("renewal") if not reset else None
+    if not reset and isinstance(existing, dict):
+        renewal = existing
+        renewal["detected"] = False
+        renewal["attempted"] = False
+        renewal["success"] = False
+        renewal["error"] = ""
+        renewal["message"] = ""
+        renewal["after_due"] = None
+        renewal["source"] = source
+        renewal.setdefault("prompt_text", "")
+        renewal.setdefault("prompt_before", "")
+        renewal.setdefault("prompt_after", "")
+        if not renewal.get("before_due"):
+            renewal["before_due"] = (before_subscription or {}).get("freeRenewalDueAt")
+    else:
+        renewal = {
+            "detected": False,
+            "prompt_text": "",
+            "prompt_before": "",
+            "prompt_after": "",
+            "attempted": False,
+            "success": False,
+            "error": "",
+            "message": "",
+            "before_due": (before_subscription or {}).get("freeRenewalDueAt"),
+            "after_due": None,
+            "dialog_text": "",
+            "source": source,
+        }
+        result["renewal"] = renewal
 
     btn, in_dialog, prompt_text = find_renew_trigger(page)
-    renewal["prompt_text"] = prompt_text or ""
-    renewal["prompt_before"] = prompt_text or ""
+    renewal["prompt_text"] = prompt_text or renewal.get("prompt_text", "")
+    if prompt_text and not renewal.get("prompt_before"):
+        renewal["prompt_before"] = prompt_text
     if btn is None:
         if prompt_text:
             renewal["detected"] = True
@@ -1630,7 +1777,8 @@ def handle_renewal(page, result: dict, before_subscription: dict = None):
         )
         if banner_prompt:
             renewal["prompt_text"] = str(banner_prompt)[:500]
-            renewal["prompt_before"] = renewal["prompt_text"]
+            if not renewal.get("prompt_before"):
+                renewal["prompt_before"] = renewal["prompt_text"]
             prompt_text = renewal["prompt_text"]
     except Exception:
         pass
@@ -2196,7 +2344,24 @@ def format_wechat_message(result: dict, beijing_time_str: str) -> str:
         if sub.get("freeRenewalDueAt"):
             lines.append(f"📅 免费续期截止：{fmt_datetime_beijing(sub.get('freeRenewalDueAt'))}（北京时间）")
         if sub.get("freeRenewalOpensAt"):
-            lines.append(f"🔓 续期按钮解锁：{fmt_datetime_beijing(sub.get('freeRenewalOpensAt'))}（北京时间）")
+            opens_value = sub.get("freeRenewalOpensAt")
+            opens_hours = hours_until(opens_value)
+            if opens_hours is None:
+                unlock_state = ""
+            elif opens_hours <= 0:
+                unlock_state = "已解锁"
+            elif opens_hours < 1:
+                unlock_state = f"约 {max(1, int(round(opens_hours * 60)))} 分钟后解锁"
+            elif opens_hours < 24:
+                unlock_state = f"约 {int(round(opens_hours))} 小时后解锁"
+            else:
+                unlock_state = f"约 {opens_hours / 24:.1f} 天后解锁"
+            if unlock_state:
+                lines.append(
+                    f"🔓 续期按钮解锁：{fmt_datetime_beijing(opens_value)}（北京时间，{unlock_state}）"
+                )
+            else:
+                lines.append(f"🔓 续期按钮解锁：{fmt_datetime_beijing(opens_value)}（北京时间）")
         if sub.get("gracePeriodEndsAt"):
             lines.append(f"⚠️ 宽限期截止：{fmt_datetime_beijing(sub.get('gracePeriodEndsAt'))}（北京时间）")
     else:
@@ -2439,13 +2604,108 @@ def main():
                     if initial.get("error"):
                         result["errors"].append(initial["error"])
 
-                    # 3) 检测并执行续期
+                    # 3) 先检查 Dashboard 的宽限期续期提示
                     handle_renewal(page, result, result.get("subscription") or {})
-                    if result["renewal"].get("error"):
-                        result["errors"].append(f"续期：{result['renewal']['error']}")
+                    renewal = result.get("renewal") or {}
+                    if renewal.get("error"):
+                        result["errors"].append(f"续期：{renewal['error']}")
 
-                    # 续期后刷新 Dashboard 并重新收集部署列表
-                    if result["renewal"].get("success"):
+                    # 3b) Dashboard 没有触发续期时，到 Billing 页面检查免费套餐续期按钮。
+                    #     免费套餐的续期入口在 Billing 的 plan strip，按钮在到期前 3 天解锁；
+                    #     Dashboard 横幅只在到期后的宽限期才出现，只看 Dashboard 会漏续期。
+                    current_sub = result.get("subscription") or {}
+                    is_free = str(current_sub.get("accountTier") or "").lower() == "free"
+                    has_deployments = bool(initial.get("deployments"))
+                    has_renewal_cycle = bool(
+                        current_sub.get("freeRenewalDueAt")
+                        or current_sub.get("status") == "grace_period"
+                    )
+                    can_check_billing = (
+                        is_free
+                        and has_deployments
+                        and has_renewal_cycle
+                        and not current_sub.get("adminOverride")
+                    )
+                    billing_attempted = False
+                    billing_loaded = False
+                    if can_check_billing and not renewal.get("success") and not renewal.get("attempted"):
+                        billing_attempted = True
+                        try:
+                            billing_loaded = open_billing_page(page, timeout=30)
+                            if billing_loaded:
+                                billing_before = collect_billing(page)
+                                if billing_before.get("subscription"):
+                                    result["subscription"] = billing_before["subscription"]
+                                btn_before = billing_before.get("button") or {}
+                                renewal["billing_button_before"] = btn_before
+                                if btn_before.get("found"):
+                                    print(
+                                        f"💳 Billing 续期按钮（续期前）："
+                                        f"{btn_before.get('label') or btn_before.get('kind')} "
+                                        f"(enabled={btn_before.get('enabled')})"
+                                    )
+                                    state_word = "已解锁" if btn_before.get("enabled") else "冷却中"
+                                    if not renewal.get("prompt_before"):
+                                        renewal["prompt_before"] = (
+                                            f"Billing 续期按钮：{btn_before.get('label') or btn_before.get('kind')}"
+                                            f"（{state_word}）"
+                                        )
+                                    if not btn_before.get("enabled"):
+                                        # 有续期入口但尚未到解锁时间：记录为“检测到提示但未执行”
+                                        renewal["detected"] = True
+                                # 只有按钮已解锁（或发现可点击的续期入口）才执行续期
+                                if btn_before.get("enabled") or find_renew_trigger(page)[0] is not None:
+                                    handle_renewal(
+                                        page,
+                                        result,
+                                        result.get("subscription") or {},
+                                        reset=False,
+                                        source="billing",
+                                    )
+                                    renewal = result.get("renewal") or renewal
+                                    if renewal.get("error"):
+                                        result["errors"].append(f"续期：{renewal['error']}")
+                            else:
+                                result["errors"].append("Billing 页面未能加载出免费套餐续期按钮")
+                        except Exception as e:
+                            print(f"  ⚠️ Billing 续期检查异常: {e}")
+                            result["errors"].append(f"Billing 续期检查异常: {e}")
+
+                    # 3c) 续期成功后，抓取 Billing 页续期后的按钮/套餐状态；
+                    #     这一步也能把“续期后页面提示”与“续期前”区分开。
+                    renewal = result.get("renewal") or {}
+                    if renewal.get("success"):
+                        try:
+                            billing_attempted = True
+                            if open_billing_page(page, timeout=30):
+                                billing_loaded = True
+                                billing_after = collect_billing(page)
+                                if billing_after.get("subscription"):
+                                    result["subscription"] = billing_after["subscription"]
+                                    if not renewal.get("after_due"):
+                                        renewal["after_due"] = billing_after["subscription"].get("freeRenewalDueAt")
+                                btn_after = billing_after.get("button") or {}
+                                renewal["billing_button_after"] = btn_after
+                                if btn_after.get("found"):
+                                    print(
+                                        f"💳 Billing 续期按钮（续期后）："
+                                        f"{btn_after.get('label') or btn_after.get('kind')} "
+                                        f"(enabled={btn_after.get('enabled')})"
+                                    )
+                                    label_after = btn_after.get("label") or ""
+                                    if label_after and (
+                                        not renewal.get("prompt_after")
+                                        or renewal.get("prompt_after") == "无续期提示（套餐已恢复正常）"
+                                    ):
+                                        state_after = "已解锁" if btn_after.get("enabled") else "冷却中"
+                                        renewal["prompt_after"] = (
+                                            f"Billing 续期按钮：{label_after}（{state_after}）"
+                                        )
+                        except Exception as e:
+                            print(f"  ⚠️ 续期后读取 Billing 页面异常: {e}")
+
+                    # 回到 Dashboard 并重新收集部署列表
+                    if billing_attempted or renewal.get("success"):
                         try:
                             page.goto(DASHBOARD_URL, wait_until="domcontentloaded", timeout=60000)
                             wait_dashboard_ready(page, timeout=60)
@@ -2478,10 +2738,20 @@ def main():
                                     break
                                 page.wait_for_timeout(3000)
                                 fresh = collect_dashboard(page)
-                    if fresh.get("subscription"):
-                        result["subscription"] = fresh["subscription"]
+                    fresh_sub = fresh.get("subscription")
+                    if fresh_sub:
+                        current_sub = result.get("subscription") or {}
+                        cur_due_dt = parse_datetime_utc(current_sub.get("freeRenewalDueAt"))
+                        fresh_due_dt = parse_datetime_utc(fresh_sub.get("freeRenewalDueAt"))
+                        # Dashboard 数据可能短暂滞后：如果 Billing 页面读到的到期时间更晚，
+                        # 则保留 Billing 的订阅信息，避免报告又显示回旧到期时间。
+                        if cur_due_dt and fresh_due_dt and fresh_due_dt < cur_due_dt:
+                            pass
+                        else:
+                            result["subscription"] = fresh_sub
+                        final_sub = result.get("subscription") or {}
                         if result["renewal"]:
-                            result["renewal"]["after_due"] = fresh["subscription"].get("freeRenewalDueAt")
+                            result["renewal"]["after_due"] = final_sub.get("freeRenewalDueAt")
                     deps = fresh.get("deployments") or []
                     if not deps:
                         result["errors"].append("Dashboard 中未找到任何部署")
