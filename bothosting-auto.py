@@ -27,7 +27,9 @@ Bot-Hosting.net 自动登录 / 免费套餐续期 / 部署状态巡检（Camoufo
 
 import glob
 import json
+import math
 import os
+import random
 import re
 import subprocess
 import sys
@@ -40,8 +42,13 @@ import requests
 
 try:
     from camoufox.sync_api import Camoufox
-except ImportError:  # 便于在没有安装 Camoufox 的环境里做语法 / 纯函数自检
-    Camoufox = None
+except ImportError:
+    # 最新版 Camoufox 已把内核迁到 camoucat / camoucore；若旧别名不再提供，
+    # 直接使用新包名导入（Camoucat 仍导出 Camoufox 兼容别名）。
+    try:
+        from camoucat.sync_api import Camoucat as Camoufox
+    except ImportError:  # 便于在没有安装 Camoufox 的环境里做语法 / 纯函数自检
+        Camoufox = None
 
 # ==================== 配置项 ====================
 SITE_URL = os.getenv("BOTHOSTING_SITE_URL", "https://bot-hosting.net").rstrip("/")
@@ -1080,35 +1087,154 @@ def trigger_ripple(page, x: float, y: float):
         pass
 
 
+_MOUSE_POS = {}
+
+
+def _human_pause(min_sec: float = 0.08, max_sec: float = 0.25):
+    """随机停顿，避免动作间隔固定成机器节奏。"""
+    time.sleep(random.uniform(min_sec, max_sec))
+
+
+def _viewport_size(page) -> tuple:
+    try:
+        vs = page.viewport_size
+        if vs:
+            return int(vs.get("width") or 1280), int(vs.get("height") or 720)
+    except Exception:
+        pass
+    try:
+        size = page.evaluate("() => ({w: window.innerWidth, h: window.innerHeight})")
+        return int(size.get("w") or 1280), int(size.get("h") or 720)
+    except Exception:
+        return 1280, 720
+
+
+def _bezier_points(p0, p1, p2, p3, n: int):
+    pts = []
+    for i in range(1, n + 1):
+        t = i / n
+        mt = 1.0 - t
+        x = mt**3 * p0[0] + 3 * mt * mt * t * p1[0] + 3 * mt * t * t * p2[0] + t**3 * p3[0]
+        y = mt**3 * p0[1] + 3 * mt * mt * t * p1[1] + 3 * mt * t * t * p2[1] + t**3 * p3[1]
+        pts.append((x, y))
+    return pts
+
+
+def human_mouse_move(page, x: float, y: float):
+    """用带随机控制点的三次贝塞尔曲线移动鼠标（Camoufox 是 Firefox，没有 CDP）。"""
+    key = id(page)
+    vw, vh = _viewport_size(page)
+    start = _MOUSE_POS.get(key)
+    if (
+        start is None
+        or not (0 <= start[0] <= vw)
+        or not (0 <= start[1] <= vh)
+    ):
+        start = (random.uniform(vw * 0.15, vw * 0.85), random.uniform(vh * 0.15, vh * 0.85))
+
+    dx, dy = x - start[0], y - start[1]
+    dist = math.hypot(dx, dy)
+    if dist < 2:
+        page.mouse.move(x, y)
+        _MOUSE_POS[key] = (x, y)
+        return
+
+    # 垂直于移动方向随机偏移控制点，形成自然的弧线
+    nx, ny = -dy / dist, dx / dist
+    bend1 = random.uniform(-0.22, 0.22) * dist
+    bend2 = random.uniform(-0.18, 0.18) * dist
+    c1 = (
+        start[0] + dx * random.uniform(0.2, 0.4) + nx * bend1,
+        start[1] + dy * random.uniform(0.2, 0.4) + ny * bend1,
+    )
+    c2 = (
+        start[0] + dx * random.uniform(0.6, 0.8) + nx * bend2,
+        start[1] + dy * random.uniform(0.6, 0.8) + ny * bend2,
+    )
+    points = _bezier_points(start, c1, c2, (x, y), random.randint(18, 30))
+    skip_every = random.randint(2, 4)
+    for i, (px, py) in enumerate(points):
+        page.mouse.move(px, py)
+        if i % skip_every == 0:
+            time.sleep(random.uniform(0.004, 0.016))
+    _human_pause(0.04, 0.12)
+    page.mouse.move(x, y)
+    _MOUSE_POS[key] = (x, y)
+
+
+def human_click_point(page, x: float, y: float):
+    """在页面坐标处执行一次带随机停顿、真实鼠标按下/抬起的点击。"""
+    human_mouse_move(page, x, y)
+    _human_pause(0.05, 0.16)
+    trigger_ripple(page, x, y)
+    page.mouse.down()
+    time.sleep(random.uniform(0.045, 0.13))
+    page.mouse.up()
+    _human_pause(0.06, 0.18)
+
+
 def visual_click_locator(page, locator) -> bool:
-    """带 Canvas 红色圆圈特效的模拟点击"""
+    """模拟真人点击：滚动、随机落点、贝塞尔鼠标轨迹、随机按压时长。"""
     try:
         locator.scroll_into_view_if_needed(timeout=5000)
-        time.sleep(0.3)
+        _human_pause(0.08, 0.22)
         box = locator.bounding_box()
         if box and box["width"] > 0 and box["height"] > 0:
-            x = box["x"] + box["width"] / 2
-            y = box["y"] + box["height"] / 2
-            print(f"  🎯 触发红色圆圈高亮点击: ({x:.1f}, {y:.1f})")
-            page.mouse.move(x, y, steps=10)
-            time.sleep(0.1)
-            trigger_ripple(page, x, y)
-            time.sleep(0.15)
-            page.mouse.down()
-            time.sleep(0.08)
-            page.mouse.up()
-            time.sleep(0.2)
+            # 落点取元素内部随机位置，避免每次都精准点正中心
+            x = box["x"] + box["width"] * random.uniform(0.28, 0.72)
+            y = box["y"] + box["height"] * random.uniform(0.28, 0.72)
+            print(f"  🎯 模拟点击: ({x:.1f}, {y:.1f})")
+            human_click_point(page, x, y)
             return True
-        else:
-            locator.click(force=True)
-            return True
+        _human_pause(0.05, 0.12)
+        locator.click(force=True)
+        return True
     except Exception as e:
         print(f"  ⚠️ 坐标点击异常，降级原生点击: {e}")
         try:
+            _human_pause(0.05, 0.12)
             locator.click(force=True)
             return True
         except Exception:
             return False
+
+
+def human_type_text(page, text: str, min_delay: float = 0.045, max_delay: float = 0.13):
+    """逐字符输入，带随机击键间隔和偶尔的短暂停顿。"""
+    for ch in text:
+        page.keyboard.type(ch)
+        time.sleep(random.uniform(min_delay, max_delay))
+        if random.random() < 0.08:
+            time.sleep(random.uniform(0.15, 0.38))
+
+
+def human_fill(page, locator, text: str) -> bool:
+    """用真实鼠标聚焦 + 键盘逐字输入；失败时才回退到 fill。"""
+    if not visual_click_locator(page, locator):
+        return False
+    _human_pause(0.08, 0.18)
+    mod = "Meta" if sys.platform == "darwin" else "Control"
+    try:
+        page.keyboard.press(f"{mod}+A")
+        _human_pause(0.04, 0.1)
+        page.keyboard.press("Backspace")
+    except Exception:
+        pass
+    _human_pause(0.06, 0.16)
+    try:
+        human_type_text(page, text)
+    except Exception as e:
+        print(f"  ⚠️ 逐字输入异常，回退 fill: {e}")
+        locator.fill(text)
+        return True
+    try:
+        if locator.input_value() != text:
+            print("  ⚠️ 逐字输入结果不一致，使用 fill 兜底")
+            locator.fill(text)
+    except Exception:
+        pass
+    _human_pause(0.12, 0.3)
+    return True
 
 
 # ==================== 企微发送（自动分片） ====================
@@ -1329,12 +1455,19 @@ def ensure_turnstile_passed(page, timeout: int = 60, scope: str = "") -> bool:
                 continue
 
             clicked = False
-            # 2a) 如果页面已经出现 checkbox / label，优先直接点击
+            # 2a) 如果页面已经出现 checkbox / label，优先用模拟人类点击
             for sel in ('input[type="checkbox"]', '[role="checkbox"]', "label"):
                 try:
                     loc = frame.locator(sel)
                     if loc.count() > 0:
-                        loc.first.click(timeout=3000, force=True)
+                        target = loc.first
+                        ok = False
+                        try:
+                            ok = visual_click_locator(page, target)
+                        except Exception:
+                            ok = False
+                        if not ok:
+                            target.click(timeout=3000, force=True)
                         print(f"  🎯 已点击 Turnstile 复选框（{sel}）")
                         clicked = True
                         break
@@ -1350,10 +1483,23 @@ def ensure_turnstile_passed(page, timeout: int = 60, scope: str = "") -> bool:
                         pos = click_positions[idx % len(click_positions)]
                         click_attempt[key] = idx + 1
                         print(f"  🎯 点击 Turnstile 组件区域 {pos}，等待验证…")
+                        clicked_box = False
                         try:
-                            body.click(position=pos, timeout=2000)
+                            body_box = body.bounding_box()
+                            if body_box and body_box["width"] > 0 and body_box["height"] > 0:
+                                vw, vh = _viewport_size(page)
+                                cx = body_box["x"] + pos["x"]
+                                cy = body_box["y"] + pos["y"]
+                                if 0 <= cx <= vw and 0 <= cy <= vh:
+                                    human_click_point(page, cx, cy)
+                                    clicked_box = True
                         except Exception:
-                            pass
+                            clicked_box = False
+                        if not clicked_box:
+                            try:
+                                body.click(position=pos, timeout=2000)
+                            except Exception:
+                                pass
                         time.sleep(0.3)
                         if get_turnstile_token(page, scope):
                             print("  🎉 Turnstile 验证通过（Token 已生成）")
@@ -1520,9 +1666,8 @@ def login(page, login_attempt: int = 1) -> tuple:
     shot(page, f"01_login_page{suffix}")
 
     email_input = page.locator("#email").first
-    visual_click_locator(page, email_input)
-    email_input.fill(ACCOUNT_USER)
-    time.sleep(0.3)
+    human_fill(page, email_input, ACCOUNT_USER)
+    _human_pause(0.15, 0.35)
 
     email_form = page.locator("form:has(#email)").first
     email_btn = email_form.locator('button[type="submit"]').first
@@ -1552,9 +1697,8 @@ def login(page, login_attempt: int = 1) -> tuple:
     page.wait_for_timeout(800)
     shot(page, f"02_password_step{suffix}")
 
-    visual_click_locator(page, pwd)
-    pwd.fill(ACCOUNT_PASS)
-    time.sleep(0.4)
+    human_fill(page, pwd, ACCOUNT_PASS)
+    _human_pause(0.15, 0.4)
 
     scope = "form:has(#ea-password)"
     signin_form = page.locator(scope).first

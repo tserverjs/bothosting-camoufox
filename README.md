@@ -54,7 +54,7 @@
 | --- | --- |
 | `bothosting-auto.py` | 主脚本：登录、Turnstile、续期、部署巡检、企业微信推送 |
 | `.github/workflows/bothosting.yml` | GitHub Actions 工作流（每天北京时间 10:00 + 手动触发） |
-| `requirements.txt` | Python 依赖（固定 `camoufox[geoip]==0.5.9`） |
+| `requirements.txt` | Python 依赖（使用最新 `camoufox[geoip]` 与 `requests`，不固定版本） |
 | `setup_secrets.py` | 用 GitHub API 一键写入 Actions Secrets（需 `GITHUB_TOKEN` 与 `pynacl`） |
 | `trigger_workflows.py` | 外部 cron / 手动调用 `workflow_dispatch` 触发工作流 |
 | `.gitignore` | 忽略截图、录屏、缓存等 |
@@ -161,6 +161,16 @@ python bothosting-auto.py --check-ffmpeg
   - 对非运行中的部署，进入 `/dash/deployments/{id}`，在 `.dep-head .pgroup` 里查找可点击的启动按钮并点击；点击后轮询状态直到变为 `starting` / `running` 或超时。
 - **企业微信**：文本消息 content 上限 2048 字节，脚本按 UTF-8 字节数在换行处切分后逐条发送。
 - **失败可观测**：关键步骤截图到 `screenshots/`；看门狗在超过 `WATCHDOG_SECONDS` 时强制中止并给企微发送超时告警。
+
+## 🖱️ 真人化输入 / 关于 CDP
+
+Camoufox 基于 **Firefox**，而 **CDP（Chrome DevTools Protocol）只支持 Chromium**，所以不能在 Camoufox 里直接使用 CDP 的 `Input.dispatchMouseEvent`。本项目保持 Camoufox 的前提下，使用 Playwright 的底层鼠标/键盘输入事件模拟真人：
+
+- 邮箱/密码逐字符输入，随机击键间隔与偶发停顿；
+- 点击使用随机落点、贝塞尔曲线鼠标轨迹、随机按压时长，并开启 Camoufox `humanize=True`；
+- Turnstile 的复选框/组件点击也走真人化点击。
+
+如果必须使用 CDP，就需要把浏览器换成 Chromium（Playwright Chromium/CDP），但这将不再是 Camoufox 方案。
 
 ## ⚠️ 注意事项
 
