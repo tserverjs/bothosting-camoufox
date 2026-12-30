@@ -176,6 +176,7 @@ python bothosting-auto.py --check-ffmpeg
 3. **已停用的部署**：站点逻辑里 `lifecycleState === "suspended"` 时电源按钮会被禁用/隐藏；续期成功后通常会由后端自动恢复。脚本仍会按你的要求进入详情页寻找 Start 按钮，找不到时会在推送里说明。
 4. 请遵守 Bot-Hosting.net 的服务条款与合理使用限制，不要高频运行或滥用自动化。默认每天一次即可覆盖免费套餐 4 天续期窗口。
 5. 页面结构可能随站点更新变化。主要选择器 / 接口集中在 `bothosting-auto.py` 的 `SCRAPE_DASHBOARD_JS`、`find_renew_trigger`、`find_start_button` 中，便于后续维护。
+6. **登录 Turnstile 失败会自动重试**：组件报错、出现 `-fr` 失败反馈 frame 或超时时，脚本会清 Cookie、刷新登录页并重试（默认最多 4 次，可通过 `LOGIN_MAX_ATTEMPTS` 调整）。如果仍失败或续期请求失败，脚本在企微通知和结果文件写完后会以非零状态退出，让 GitHub Actions 运行直接显示 failure（截图/录屏步骤仍会执行）。
 
 ## 🧪 推送示例
 

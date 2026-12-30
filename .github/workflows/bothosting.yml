@@ -148,6 +148,7 @@ jobs:
           MAX_DEPLOYMENTS: "10"
           START_WAIT_SECONDS: "45"
           TURNSTILE_TIMEOUT: "90"
+          LOGIN_MAX_ATTEMPTS: "4"
         run: |
           echo "⏰ 当前运行时间（北京时间）：$(date)"
           echo "🌐 代理配置状态: ${PROXY_SERVER:-直连}"

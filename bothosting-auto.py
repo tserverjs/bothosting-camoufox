@@ -88,6 +88,8 @@ START_WAIT_SECONDS = int(os.getenv("START_WAIT_SECONDS", "45") or "45")
 TURNSTILE_TIMEOUT = int(os.getenv("TURNSTILE_TIMEOUT", "90") or "90")
 # 看门狗硬超时（秒）
 WATCHDOG_SECONDS = int(os.getenv("WATCHDOG_SECONDS", "900") or "900")
+# 登录最多尝试次数（Turnstile 失败 / 页面加载超时时会清 Cookie、刷新登录页重试）
+LOGIN_MAX_ATTEMPTS = int(os.getenv("LOGIN_MAX_ATTEMPTS", "4") or "4")
 
 # 运行过程中捕获到的浏览器原生弹窗文案（如 confirm/alert），用于诊断与通知
 DIALOG_MESSAGES = []
@@ -1253,7 +1255,10 @@ def ensure_turnstile_passed(page, timeout: int = 60, scope: str = "") -> bool:
     print(f"🛡️ 开始进行 Turnstile 验证检查（{label}）...")
     deadline = time.time() + timeout
     last_click = {}
+    click_attempt = {}
     last_debug = 0.0
+    feedback_count = 0
+    started_at = time.time()
     click_positions = [{"x": 30, "y": 32}, {"x": 45, "y": 32}, {"x": 60, "y": 32}]
 
     while time.time() < deadline:
@@ -1271,13 +1276,30 @@ def ensure_turnstile_passed(page, timeout: int = 60, scope: str = "") -> bool:
                 name = getattr(f, "name", "") or ""
                 if "challenges.cloudflare.com" not in url:
                     continue
+                # -fr 是 Turnstile 的失败反馈(frame)；不是验证组件，不能点击它
+                if name.endswith("-fr"):
+                    continue
                 if widget_ids:
-                    if any(w and (w == name or w in name or w in url) for w in widget_ids):
+                    if any(w and (w == name or w in url) for w in widget_ids):
                         cf_frames.append(f)
                 elif "turnstile" in url or "cf-chl" in url or name.startswith("cf-chl"):
                     cf_frames.append(f)
         except Exception:
             cf_frames = []
+
+        # 出现 Turnstile 反馈 frame 通常代表本轮验证失败，快速返回给上层刷新重试，
+        # 不要干等整个 timeout。
+        try:
+            fb = [
+                f for f in page.frames
+                if (getattr(f, "name", "") or "").endswith("-fr")
+            ]
+            feedback_count = feedback_count + 1 if fb else 0
+            if feedback_count >= 2:
+                print("  ⚠️ 检测到 Turnstile 失败反馈报告（Feedback），结束本轮验证")
+                return False
+        except Exception:
+            pass
 
         for frame in cf_frames:
             key = (
@@ -1286,6 +1308,24 @@ def ensure_turnstile_passed(page, timeout: int = 60, scope: str = "") -> bool:
             )
             now = time.time()
             if now - last_click.get(key, 0.0) < 3.0:
+                continue
+
+            # Turnstile frame 内出现明确错误提示时，跳过点击，快速失败重试
+            try:
+                ftxt = normalize_text(frame.locator("body").inner_text(timeout=800))
+            except Exception:
+                ftxt = ""
+            if ftxt and re.search(
+                r"验证失败|出错|请重试|无法验证|verification failed|something went wrong|"
+                r"try again|failed to verify|no se pudo verificar|échec|erreur|fehlgeschlagen",
+                ftxt,
+                re.I,
+            ):
+                print(f"  ⚠️ Turnstile 组件报错: {ftxt[:120]}")
+                return False
+
+            # 先给 Turnstile 一点自动完成的时间，避免刚加载就连续点击干扰挑战
+            if now - started_at < 3.0:
                 continue
 
             clicked = False
@@ -1301,21 +1341,23 @@ def ensure_turnstile_passed(page, timeout: int = 60, scope: str = "") -> bool:
                 except Exception:
                     pass
 
-            # 2b) 否则点击 iframe 内复选框常见坐标
+            # 2b) 否则轮换点击 iframe 内复选框常见坐标（每次只点一个位置，降低重复点击干扰）
             if not clicked:
                 try:
                     body = frame.locator("body")
                     if body.count() > 0:
-                        print("  🎯 点击 Turnstile 组件区域，等待验证…")
-                        for pos in click_positions:
-                            try:
-                                body.click(position=pos, timeout=2000)
-                            except Exception:
-                                pass
-                            time.sleep(0.3)
-                            if get_turnstile_token(page, scope):
-                                print("  🎉 Turnstile 验证通过（Token 已生成）")
-                                return True
+                        idx = click_attempt.get(key, 0)
+                        pos = click_positions[idx % len(click_positions)]
+                        click_attempt[key] = idx + 1
+                        print(f"  🎯 点击 Turnstile 组件区域 {pos}，等待验证…")
+                        try:
+                            body.click(position=pos, timeout=2000)
+                        except Exception:
+                            pass
+                        time.sleep(0.3)
+                        if get_turnstile_token(page, scope):
+                            print("  🎉 Turnstile 验证通过（Token 已生成）")
+                            return True
                 except Exception as e:
                     print(f"  ℹ️ Turnstile 点击尝试失败: {e}")
             last_click[key] = time.time()
@@ -1442,21 +1484,40 @@ def wait_dashboard_ready(page, timeout: int = 60) -> bool:
     return False
 
 
-def login(page) -> tuple:
-    """打开登录页 -> 填邮箱 Continue with email -> 填密码 -> Turnstile -> Sign in。"""
-    print(f"🌐 打开登录页: {LOGIN_URL}")
+def login(page, login_attempt: int = 1) -> tuple:
+    """打开登录页 -> 填邮箱 Continue with email -> 填密码 -> Turnstile -> Sign in。
+
+    Turnstile 失败（组件报错 / Feedback frame / 超时）或页面加载失败时，清 Cookie、
+    刷新登录页重新尝试，最多 LOGIN_MAX_ATTEMPTS 次。
+    """
+    suffix = f"_attempt{login_attempt}" if login_attempt > 1 else ""
+    print(f"🌐 打开登录页（第 {login_attempt}/{LOGIN_MAX_ATTEMPTS} 次）: {LOGIN_URL}")
+
+    # 清掉上一轮失败可能遗留的 cookie / Turnstile 状态，拿到全新的挑战
+    try:
+        page.context.clear_cookies()
+    except Exception:
+        pass
+
     try:
         page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=60000)
     except Exception as e:
         print(f"❌ 打开登录页异常: {e}")
+        if login_attempt < LOGIN_MAX_ATTEMPTS:
+            page.wait_for_timeout(2000)
+            return login(page, login_attempt + 1)
         return False, f"打开登录页失败: {e}"
     page.wait_for_timeout(2000)
 
     if not wait_login_form_ready(page, timeout=60):
-        shot(page, "01_login_page_failed")
+        shot(page, f"01_login_page_failed{suffix}")
+        if login_attempt < LOGIN_MAX_ATTEMPTS:
+            print(f"⚠️ 登录页未加载出邮箱输入框，刷新登录页重试（{login_attempt + 1}/{LOGIN_MAX_ATTEMPTS}）…")
+            page.wait_for_timeout(2000)
+            return login(page, login_attempt + 1)
         return False, "登录页未能加载出邮箱输入框（可能被 Cloudflare 拦截）"
 
-    shot(page, "01_login_page")
+    shot(page, f"01_login_page{suffix}")
 
     email_input = page.locator("#email").first
     visual_click_locator(page, email_input)
@@ -1466,20 +1527,30 @@ def login(page) -> tuple:
     email_form = page.locator("form:has(#email)").first
     email_btn = email_form.locator('button[type="submit"]').first
     if email_btn.count() == 0:
+        if login_attempt < LOGIN_MAX_ATTEMPTS:
+            page.wait_for_timeout(1500)
+            return login(page, login_attempt + 1)
         return False, "未找到「Continue with email」提交按钮"
     print("📨 点击 Continue with email，进入密码步骤…")
     if not visual_click_locator(page, email_btn):
+        if login_attempt < LOGIN_MAX_ATTEMPTS:
+            page.wait_for_timeout(1500)
+            return login(page, login_attempt + 1)
         return False, "点击 Continue with email 按钮失败"
 
     pwd = page.locator("#ea-password").first
     try:
         pwd.wait_for(state="visible", timeout=20000)
     except Exception:
-        shot(page, "02_password_step_failed")
+        shot(page, f"02_password_step_failed{suffix}")
         err = visible_login_error(page)
+        if login_attempt < LOGIN_MAX_ATTEMPTS:
+            print(f"⚠️ 未出现 Password 输入框{('：' + err) if err else ''}，刷新登录页重试…")
+            page.wait_for_timeout(1500)
+            return login(page, login_attempt + 1)
         return False, f"未出现 Password 输入框{('：' + err) if err else ''}"
     page.wait_for_timeout(800)
-    shot(page, "02_password_step")
+    shot(page, f"02_password_step{suffix}")
 
     visual_click_locator(page, pwd)
     pwd.fill(ACCOUNT_PASS)
@@ -1489,12 +1560,16 @@ def login(page) -> tuple:
     signin_form = page.locator(scope).first
     signin_btn = signin_form.locator('button[type="submit"]').first
 
-    for attempt in range(1, 3):
+    for api_attempt in range(1, 3):
         # 1) 等待 Turnstile 通过
         if not ensure_turnstile_passed(page, timeout=TURNSTILE_TIMEOUT, scope=scope):
-            shot(page, f"03_turnstile_failed_{attempt}")
+            shot(page, f"03_turnstile_failed_{api_attempt}{suffix}")
+            if login_attempt < LOGIN_MAX_ATTEMPTS:
+                print(f"⚠️ Turnstile 验证失败，刷新登录页重试（{login_attempt + 1}/{LOGIN_MAX_ATTEMPTS}）…")
+                page.wait_for_timeout(1500)
+                return login(page, login_attempt + 1)
             return False, "Cloudflare Turnstile 验证未通过"
-        shot(page, f"03_turnstile_ok_{attempt}")
+        shot(page, f"03_turnstile_ok_{api_attempt}{suffix}")
 
         # 2) 点击 Sign in
         try:
@@ -1503,6 +1578,9 @@ def login(page) -> tuple:
             pass
         print("🔐 点击 Sign in 登录…")
         if not visual_click_locator(page, signin_btn):
+            if login_attempt < LOGIN_MAX_ATTEMPTS:
+                page.wait_for_timeout(1500)
+                return login(page, login_attempt + 1)
             return False, "点击 Sign in 按钮失败"
 
         # 3) 等待登录结果（URL 离开 /login 或出现错误提示）
@@ -1512,7 +1590,7 @@ def login(page) -> tuple:
             try:
                 path = urlparse(page.url).path or ""
                 if "/login/2fa" in path or path.endswith("/2fa"):
-                    shot(page, "04_login_2fa")
+                    shot(page, f"04_login_2fa{suffix}")
                     return False, "账号启用了两步验证（2FA），脚本暂不支持，请手动处理"
                 if "/login" not in path and page.url or dashboard_markers_present(page):
                     # 登录成功（URL 已离开 /login，或页面已经渲染出 Dashboard 内容）
@@ -1537,18 +1615,24 @@ def login(page) -> tuple:
                 pass
             time.sleep(0.8)
 
-        shot(page, f"04_login_failed_{attempt}")
-        if "/login" in (urlparse(page.url).path or "").lower() and attempt < 2 and (
+        shot(page, f"04_login_failed_{api_attempt}{suffix}")
+        path_now = urlparse(page.url).path or ""
+        captcha_like = bool(
             not last_err
             or re.search(
                 r"captcha|turnstile|challenge|bot|验证|人机|robot|human|verif",
                 last_err,
                 re.I,
             )
-        ):
-            print(f"⚠️ 登录未成功（{last_err or '无错误文案'}），重新等待 Turnstile 后重试一次…")
+        )
+        if "/login" in path_now.lower() and api_attempt < 2 and captcha_like:
+            print(f"⚠️ 登录未成功（{last_err or '无错误文案'}），重新等待 Turnstile 后重试…")
             page.wait_for_timeout(1500)
             continue
+        if "/login" in path_now.lower() and login_attempt < LOGIN_MAX_ATTEMPTS and captcha_like:
+            print(f"⚠️ 登录未成功（{last_err or '无错误文案'}），刷新登录页重试（{login_attempt + 1}/{LOGIN_MAX_ATTEMPTS}）…")
+            page.wait_for_timeout(1500)
+            return login(page, login_attempt + 1)
         return False, f"登录失败，仍停留在登录页{('：' + last_err) if last_err else ''}"
 
     return False, "登录失败"
@@ -2813,9 +2897,22 @@ def main():
     elif video_ok:
         print("ℹ️ 本次未生成视频文件（录屏被禁用或时长过短）")
 
-    print("✅ Bot-Hosting 自动巡检流程结束！")
     if fatal_exc is not None:
         raise fatal_exc
+
+    login_ok = bool((result.get("login") or {}).get("ok"))
+    renewal = result.get("renewal") or {}
+    renewal_problem = bool(renewal.get("error")) or bool(
+        renewal.get("attempted") and not renewal.get("success")
+    )
+    if not login_ok:
+        print("❌ 登录失败：工作流以非零状态退出，便于在 GitHub Actions 里直接看到失败。")
+        sys.exit(1)
+    if renewal_problem:
+        print("❌ 续期未成功：工作流以非零状态退出，便于在 GitHub Actions 里直接看到失败。")
+        sys.exit(1)
+
+    print("✅ Bot-Hosting 自动巡检流程结束！")
 
 
 if __name__ == "__main__":
