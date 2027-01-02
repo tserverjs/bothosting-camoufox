@@ -294,14 +294,26 @@ def _reexec_in_isolated_netns() -> None:
             if child.poll() is not None:
                 break
             time.sleep(0.1)
-        if ns_pid:
-            slirp_proc = subprocess.Popen(
-                [slirp, "--configure", "--mtu=65520", ns_pid, "tap0"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+        if not ns_pid:
+            # unshare 未能创建命名空间（例如 GitHub Actions/容器禁止非特权 user namespace），
+            # 子进程还没有执行任何业务逻辑（写 pidfile 是它的第一条命令），
+            # 此时直接在当前网络继续运行，避免整个流程以非零状态退出。
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=5)
+                except Exception:
+                    child.kill()
+            print(
+                "⚠️ 无法创建隔离网络命名空间（系统可能禁止非特权 user namespace），"
+                "自动回退到当前网络运行"
             )
-        else:
-            print("⚠️ 未能获取命名空间 PID，继续在当前网络运行")
+            return
+        slirp_proc = subprocess.Popen(
+            [slirp, "--configure", "--mtu=65520", ns_pid, "tap0"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
         rc = child.wait()
     finally:
         if slirp_proc is not None:

@@ -126,6 +126,8 @@ jobs:
           WECHAT_WEBHOOK_KEY: ${{ secrets.WECHAT_WEBHOOK_KEY }}
           BROWSER_LOCALE: ${{ vars.BROWSER_LOCALE || vars.CAMOUFOX_LOCALE || 'zh-CN' }}
           BROWSER_TIMEZONE: "Asia/Shanghai"
+          # GitHub Actions 禁止非特权 user namespace，无需（也无法）启用 NAS 用的网络命名空间隔离
+          NETNS_ISOLATE: "false"
           # 录屏开关：仓库变量 ENABLE_VIDEO=false 可彻底关闭（脚本内也有 ffmpeg 缺失自动降级）
           ENABLE_VIDEO: ${{ vars.ENABLE_VIDEO || 'true' }}
           # 硬超时保护：超时自动中止并推送企微告警
@@ -139,7 +141,8 @@ jobs:
           echo "🌐 代理配置状态: ${PROXY_SERVER:-直连}"
           echo "🀄 浏览器语言: ${BROWSER_LOCALE}"
           echo "🎬 录屏开关: ${ENABLE_VIDEO}  看门狗: ${WATCHDOG_SECONDS}s"
-          python bothosting-auto.py
+          set -o pipefail
+          python bothosting-auto.py 2>&1 | tee run.log
 
       - name: 🔎 检查截图与录屏文件
         if: always()
@@ -202,4 +205,28 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           else
             echo "::warning title=录屏 Release::上传 webm 失败（请确认 Actions 具有 contents: write 权限）"
+          fi
+
+      - name: 📤 上传运行日志到 Release（失败排查用）
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: recording-latest
+        run: |
+          LOG_FILE="run.log"
+          if [ ! -f "$LOG_FILE" ]; then
+            echo "ℹ️ 未生成 run.log，跳过日志上传"
+            exit 0
+          fi
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" \
+              --title "🎬 Bot-Hosting 最近一次巡检录屏" \
+              --notes "由 GitHub Actions 自动更新：每次运行覆盖此附件（webm 录屏与 run.log 运行日志）。" \
+              --prerelease \
+              || echo "::warning title=运行日志 Release::创建 Release 失败"
+          fi
+          if gh release upload "$RELEASE_TAG" "$LOG_FILE" --clobber; then
+            echo "✅ 运行日志已上传：https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/run.log"
+          else
+            echo "::warning title=运行日志::上传 run.log 失败（请确认 Actions 具有 contents: write 权限）"
           fi
