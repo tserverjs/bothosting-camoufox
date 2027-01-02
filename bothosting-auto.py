@@ -56,6 +56,31 @@ LOGIN_URL = os.getenv("BOTHOSTING_LOGIN_URL", f"{SITE_URL}/login")
 DASHBOARD_URL = os.getenv("BOTHOSTING_DASHBOARD_URL", f"{SITE_URL}/dash")
 BILLING_URL = os.getenv("BOTHOSTING_BILLING_URL", f"{SITE_URL}/dash/billings")
 
+def _load_env_file(path: str = ".env.local") -> None:
+    """从本地 .env.local 读取 KEY=VALUE（已存在的环境变量优先，不覆盖）。
+
+    便于本地运行时填入真实账号，且该文件已在 .gitignore 中忽略，不会提交。
+    """
+    full = os.path.join(os.path.dirname(os.path.abspath(__file__)), path)
+    if not os.path.isfile(full):
+        return
+    try:
+        with open(full, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, value = line.partition("=")
+                key = key.strip()
+                value = value.strip().strip('"').strip("'")
+                if key and value and not os.getenv(key):
+                    os.environ[key] = value
+    except Exception as e:
+        print(f"⚠️ 读取 {path} 失败: {e}")
+
+
+_load_env_file()
+
 ACCOUNT_USER = (
     os.getenv("BOTHOSTING_USER", "") or os.getenv("BOTHOSTING_EMAIL", "")
 ).strip()

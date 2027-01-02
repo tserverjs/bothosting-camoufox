@@ -4,3 +4,5 @@ screenshots/
 videos/
 .DS_Store
 .env
+.env.local
+.venv/
