@@ -1,6 +1,10 @@
-# 🖥️ Bot-Hosting 自动续期与部署巡检（Camoufox 版）
+# 🖥️ Bot-Hosting 自动续期与部署巡检（Camoucat 隐身 Firefox 版）
 
-本项目参考 [tserverjs/obsdnhost-camoufox](https://github.com/tserverjs/obsdnhost-camoufox) 编写，使用 Python + [Camoufox](https://camoufox.com)（开源、免费、无需 license key 的反检测 Firefox 浏览器），自动完成 Bot-Hosting.net 的邮箱登录、Cloudflare Turnstile 验证、尝试免费套餐续期（站点拒绝时推送手动续期入口）、部署状态检查与启动，并通过企业微信机器人推送中文美化后的巡检结果。
+本项目参考 [daijro/camoucat](https://github.com/daijro/camoucat)（原 Camoufox）的隐身 Firefox（C++ 级指纹伪装、`humanize=True` myuri 拟人化输入），并使用 [tserverjs/obsdnhost-camoufox](https://github.com/tserverjs/obsdnhost-camoufox) 的巡检/推送基础设施，自动完成 Bot-Hosting.net 的邮箱登录、Cloudflare Turnstile 验证、尝试免费套餐续期（站点拒绝时推送手动续期入口）、部署状态检查与启动，并通过企业微信机器人推送中文美化后的巡检结果。
+
+> 默认使用 Camoucat（原 Camoufox）：C++ 源码层指纹伪装 + 驱动侧 myuri 拟人化输入，无需 License Key。也可通过 `BROWSER_ENGINE=cloak` 使用 CloakBrowser（需 Key）或 `seleniumbase` 使用真实 Chrome UC Mode。
+
+> Camoucat 免费且无需 Key。若使用代理，设置 `PROXY_SERVER` 并保持 `CAMOUCAT_GEOIP=true`，会让时区/语言/WebRTC 与代理出口 IP 自动匹配。
 
 > ⚠️ **重要：Bot-Hosting.net 官方禁止脚本自动续期**。官方文档 [Renew the Free Plan](https://bot-hosting.net/docs/guides/renew-free-subscription) 明确要求免费套餐续期必须由本人在自己的浏览器里完成，脚本/工具会被拒绝并返回：
 >
@@ -54,10 +58,12 @@
 | --- | --- |
 | `bothosting-auto.py` | 主脚本：登录、Turnstile、续期、部署巡检、企业微信推送 |
 | `.github/workflows/bothosting.yml` | GitHub Actions 工作流（每天北京时间 10:00 + 手动触发） |
-| `requirements.txt` | Python 依赖（使用最新 `camoufox[geoip]` 与 `requests`，不固定版本） |
+| `requirements.txt` | Python 依赖（`camoucat[geoip]`、`cloakbrowser[geoip]`、`seleniumbase`、`pyvirtualdisplay`、`requests`、`python-dotenv`） |
+| `CLOAKBROWSER_LICENSE_KEY` | ✅（cloak 引擎） | CloakBrowser 密钥，[免费申请](https://cloakbrowser.dev/free) 或运行 `python -m cloakbrowser login` |
 | `setup_secrets.py` | 用 GitHub API 一键写入 Actions Secrets（需 `GITHUB_TOKEN` 与 `pynacl`） |
 | `trigger_workflows.py` | 外部 cron / 手动调用 `workflow_dispatch` 触发工作流 |
-| `.gitignore` | 忽略截图、录屏、缓存等 |
+| `.env.example` | `.env` 配置模板，复制为 `.env` 后填写 |
+| `.gitignore` | 忽略截图、录屏、缓存、`.env` 等 |
 
 ## 🔐 配置 Secrets
 
@@ -74,22 +80,25 @@
 
 | Variable | 默认 | 说明 |
 | --- | --- | --- |
-| `CAMOUFOX_LOCALE` | `zh-CN` | 浏览器语言，如 `zh-CN` / `en-US` |
+| `BROWSER_ENGINE` | `camoucat` | `camoucat`（默认，无需 Key）/ `cloak`（需 Key）/ `seleniumbase`（免 Key 备选） |
+| `BROWSER_LOCALE` | `zh-CN` | 浏览器语言，如 `zh-CN` / `en-US`（兼容旧变量 `CAMOUFOX_LOCALE`） |
+| `CLOAK_HUMANIZE` | `true` | CloakBrowser 拟人化鼠标/键盘/滚动 |
+| `CLOAK_HUMAN_PRESET` | `careful` | `default` / `careful`（更慢更谨慎） |
 | `ENABLE_VIDEO` | `true` | 设为 `false` 可关闭录屏，节省时间 |
 
 也可以用脚本批量写入（本机需 `pip install pynacl requests`）：
 
 ```bash
-export GITHUB_TOKEN=ghp_xxx            # 需要 repo 权限
-export BOTHOSTING_USER='you@example.com'
-export BOTHOSTING_PASS='your-password'
-export WECHAT_WEBHOOK_KEY='xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx'   # 可留空
+cp .env.example .env
+# 编辑 .env 填写 GITHUB_TOKEN / BOTHOSTING_USER / BOTHOSTING_PASS / WECHAT_WEBHOOK_KEY
 python setup_secrets.py                # 默认写入 tserverjs/bothosting-camoufox
 ```
 
+`setup_secrets.py` 和 `trigger_workflows.py` 也会自动读取项目根目录的 `.env`，无需再手动 `export`。
+
 ## 🚀 触发方式
 
-- **手动运行**：仓库 **Actions → 🖥️ Bot-Hosting 自动续期与部署巡检（Camoufox）→ Run workflow**
+- **手动运行**：仓库 **Actions → 🖥️ Bot-Hosting 自动续期与部署巡检（Camoucat）→ Run workflow**
 - **定时运行**：默认每天 UTC 02:00（北京时间 10:00）执行一次。
 - **外部定时补跑**（解决 GitHub schedule 漂移）：
 
@@ -117,23 +126,24 @@ https://github.com/tserverjs/bothosting-camoufox/releases/download/recording-lat
 - 运行日志的 **Summary** 页面也会显示本次的直链；
 - 截图和结果 txt/json 仍通过 Artifact 上传（它们是文本/图片，zip 影响不大）。
 
+> 录屏在 Linux 下使用 Xvfb + 系统 `ffmpeg` 的 `x11grab`；不支持时自动降级为只截图，不影响续期和巡检流程。可用 `python bothosting-auto.py --check-ffmpeg` 检查。
+
 > 上传 Release 需要 `GITHUB_TOKEN` 有写权限。工作流已声明 `permissions: contents: write`。
 > 如果运行日志出现 `录屏 Release` 警告，请到仓库 **Settings → Actions → General → Workflow permissions** 确认允许 **Read and write permissions**（或为该仓库的 Actions 授予写权限）。
 
 ## 💻 本地运行
 
 ```bash
+# Linux 无桌面还需 xvfb；首次运行会下载 Camoucat 浏览器
 pip install -r requirements.txt
-python -m camoufox fetch
-# 可选：python -m playwright install-deps firefox
-export BOTHOSTING_USER='you@example.com'
-export BOTHOSTING_PASS='your-password'
-export WECHAT_WEBHOOK_KEY='xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx'   # 可留空
-# Linux 可用 HEADLESS=virtual；macOS/Windows 本地没有 Xvfb，默认自动使用 true
-# 本地有显示器时可设为 false 观察操作
-export HEADLESS=true
+python -m camoucat fetch
+cp .env.example .env
+# 编辑 .env，填写 BOTHOSTING_USER / BOTHOSTING_PASS
+# 默认 BROWSER_ENGINE=camoucat；CAMOUCAT_HEADLESS=true（推荐）或 false（有显示器）
 python bothosting-auto.py
 ```
+
+所有配置变量都会自动从项目根目录的 `.env` 读取（`.env` 已加入 `.gitignore`，不会提交到仓库）。系统环境变量优先于 `.env`，因此 GitHub Actions 里的 Secrets / Variables 配置方式保持不变。
 
 只检查录屏 ffmpeg 是否可用：
 
@@ -144,7 +154,7 @@ python bothosting-auto.py --check-ffmpeg
 ## 🧩 实现要点
 
 - **登录**：`#email` → 邮箱表单提交按钮（Continue with email）→ `#ea-password` → 登录表单里的 Turnstile → 登录表单的 `button[type=submit]`（Sign in）。成功后站点会跳转到 `/dash`。
-- **Turnstile**：登录页和续期弹窗各有一个独立的 Turnstile。脚本通过隐藏 `cf-turnstile-response` input、`window.turnstile.getResponse()` 与 `page.frames` 匹配 `cf-chl-widget-*` frame，自动点击/等待验证通过。
+- **Turnstile**：登录页和续期弹窗各有一个独立的 Turnstile。Camoucat 在 C++ 层伪装浏览器指纹，驱动侧 `humanize=True` 使用 myuri 拟人化输入；`disable_coop=True` 允许点击跨域 iframe 复选框，`main_world_eval=True` 允许 `mw:` 在页面世界读取 `window.turnstile.getResponse()`。
 - **续期**：Dashboard 在免费套餐处于宽限期时会渲染续期提示与「续期 4 天」按钮。点击后弹出 `#renew-dialog`；弹窗内再次通过 Turnstile 后点击主按钮，前端实际调用：
 
   ```http
@@ -162,19 +172,23 @@ python bothosting-auto.py --check-ffmpeg
 - **企业微信**：文本消息 content 上限 2048 字节，脚本按 UTF-8 字节数在换行处切分后逐条发送。
 - **失败可观测**：关键步骤截图到 `screenshots/`；看门狗在超过 `WATCHDOG_SECONDS` 时强制中止并给企微发送超时告警。
 
-## 🖱️ 真人化输入 / 关于 CDP
+## 🖱️ 真人化输入 / 浏览器方案
 
-Camoufox 基于 **Firefox**，而 **CDP（Chrome DevTools Protocol）只支持 Chromium**，所以不能在 Camoufox 里直接使用 CDP 的 `Input.dispatchMouseEvent`。本项目保持 Camoufox 的前提下，使用 Playwright 的底层鼠标/键盘输入事件模拟真人：
+本项目默认使用 **Camoucat**（原 Camoufox，[daijro/camoucat](https://github.com/daijro/camoucat)）：
 
-- 邮箱/密码逐字符输入，随机击键间隔与偶发停顿；
-- 点击使用随机落点、贝塞尔曲线鼠标轨迹、随机按压时长，并开启 Camoufox `humanize=True`；
-- Turnstile 的复选框/组件点击也走真人化点击。
-
-如果必须使用 CDP，就需要把浏览器换成 Chromium（Playwright Chromium/CDP），但这将不再是 Camoufox 方案。
+- Camoucat 是 C++ 级指纹伪装的隐身 Firefox，每次启动从真实设备分布生成一致身份，Playwright 通过 Juggler 隔离世界驱动；
+- 关键配置（实测能通过 Turnstile 并登录）：**身份用宿主 OS（`CAMOUCAT_OS=linux`）+ `CAMOUCAT_HEADLESS=true`**，不用跨 OS 身份（会开 canvas 随机化，像 LibreWolf）和已弃用的 `virtual`；
+- `humanize=True` 在驱动侧运行 myuri 拟人化鼠标曲线、键盘节奏与滚动；
+- `canvas_noise=True`、`disable_coop=True`、`main_world_eval=True` 为点击 Turnstile 复选框和读取页面世界变量服务；
+- 邮箱/密码逐字符输入，默认每个字符随机间隔 **80~220ms**，并随机加入 0.18~0.45s 思考停顿；
+- 点击使用随机落点、贝塞尔曲线鼠标轨迹、随机按压时长；
+- 输入速度可通过 `.env` 的 `HUMAN_TYPE_MIN_DELAY`、`HUMAN_TYPE_MAX_DELAY`、`HUMAN_TYPE_PAUSE_RATE` 调整；
+- 配置 `PROXY_SERVER` 时可用 `CLOAK_GEOIP=true` 自动匹配代理出口 IP 的时区、语言与 WebRTC。
 
 ## ⚠️ 注意事项
 
-1. **Cloudflare Turnstile** 与站点风控：Camoufox 会尽量通过验证，但 Cloudflare 策略随时可能调整；如果失败，可在本地有显示器环境（`HEADLESS=false`）观察并调整选择器 / 等待时间。
+1. **Cloudflare Turnstile** 与站点风控：CloakBrowser 会尽量避免触发/通过验证，但 Cloudflare 策略随时可能调整；机房 IP 仍可能被服务端拒绝，建议配合住宅代理 `PROXY_SERVER`。如果失败，可在本地有显示器环境（`BROWSER_HEADLESS=false`）观察并调整选择器 / 等待时间。
+1b. **CloakBrowser License Key**：免费版需在 [cloakbrowser.dev/free](https://cloakbrowser.dev/free) 用邮箱获取，写入 `.env` 的 `CLOAKBROWSER_LICENSE_KEY`（或 GitHub Actions Secrets）。
 2. **自动续期会被站点拒绝（官方政策）**：Bot-Hosting.net 官方文档明确说明免费套餐续期必须来自本人的浏览器，脚本自动续期会返回 `RENEW_AUTOMATED`：
 
    ```text
@@ -182,7 +196,7 @@ Camoufox 基于 **Firefox**，而 **CDP（Chrome DevTools Protocol）只支持 C
    不允许自动续期。请在你自己的浏览器中续期。
    ```
 
-   这不是 Camoufox 风控或脚本 bug，无法通过修改代码/浏览器绕过。本项目的处理方式是：推送失败原因、附上手动续期入口 `https://bot-hosting.net/dash/billings`，并在免费套餐到期前 48 小时提前提醒。需要全自动续期只能使用付费套餐。[官方说明](https://bot-hosting.net/docs/guides/renew-free-subscription)
+   这不是浏览器风控或脚本 bug，无法通过修改代码/浏览器绕过。本项目的处理方式是：推送失败原因、附上手动续期入口 `https://bot-hosting.net/dash/billings`，并在免费套餐到期前 48 小时提前提醒。需要全自动续期只能使用付费套餐。[官方说明](https://bot-hosting.net/docs/guides/renew-free-subscription)
 3. **已停用的部署**：站点逻辑里 `lifecycleState === "suspended"` 时电源按钮会被禁用/隐藏；续期成功后通常会由后端自动恢复。脚本仍会按你的要求进入详情页寻找 Start 按钮，找不到时会在推送里说明。
 4. 请遵守 Bot-Hosting.net 的服务条款与合理使用限制，不要高频运行或滥用自动化。默认每天一次即可覆盖免费套餐 4 天续期窗口。
 5. 页面结构可能随站点更新变化。主要选择器 / 接口集中在 `bothosting-auto.py` 的 `SCRAPE_DASHBOARD_JS`、`find_renew_trigger`、`find_start_button` 中，便于后续维护。

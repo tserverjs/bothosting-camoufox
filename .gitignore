@@ -2,6 +2,7 @@ __pycache__/
 *.pyc
 screenshots/
 videos/
+downloaded_files/
 .DS_Store
 .env
 .env.local

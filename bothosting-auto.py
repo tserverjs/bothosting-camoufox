@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Bot-Hosting.net 自动登录 / 免费套餐续期 / 部署状态巡检（Camoufox 版）
+Bot-Hosting.net 自动登录 / 免费套餐续期 / 部署状态巡检（Camoucat 隐身 Firefox）
 
 流程：
 1. 打开 https://bot-hosting.net/login ，输入邮箱后点击 Continue with email；
@@ -15,8 +15,13 @@ Bot-Hosting.net 自动登录 / 免费套餐续期 / 部署状态巡检（Camoufo
 5. 把中文美化后的巡检结果以 txt 文本发送到企业微信机器人，并保存到
    screenshots/bothosting_result.txt / .json（随 Actions Artifact 上传）。
 
-参考项目：https://github.com/tserverjs/obsdnhost-camoufox
-（复用其 Camoufox 启动方式、Turnstile 处理、企微分片发送、看门狗、录屏等基础设施）
+参考项目：
+- https://github.com/daijro/camoucat （原 Camoufox，C++ 级指纹伪装 + myuri 拟人化输入）
+- https://github.com/swimmwatch/cloakbrowser-mcp
+- https://github.com/CloakHQ/CloakBrowser
+  （C++ 源码级指纹修补的隐身 Chromium，humanize=True 拟人化输入）
+- https://github.com/tserverjs/obsdnhost-camoufox
+  （复用其 Turnstile 处理、企微分片发送、看门狗等基础设施）
 
 说明：
 - 页面语言跟随浏览器 locale，脚本尽量用 DOM 结构 / SvelteKit 数据接口判断状态，
@@ -25,30 +30,65 @@ Bot-Hosting.net 自动登录 / 免费套餐续期 / 部署状态巡检（Camoufo
   在日志 / 企业微信里报告，需要手动续期。
 """
 
-import glob
 import json
 import math
 import os
 import random
 import re
+import shutil
+import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
 import requests
 
 try:
-    from camoufox.sync_api import Camoufox
+    from dotenv import load_dotenv
 except ImportError:
-    # 最新版 Camoufox 已把内核迁到 camoucat / camoucore；若旧别名不再提供，
-    # 直接使用新包名导入（Camoucat 仍导出 Camoufox 兼容别名）。
+    load_dotenv = None
+
+try:
+    from camoucat.sync_api import Camoucat as CamoucatBrowser
+except ImportError:
     try:
-        from camoucat.sync_api import Camoucat as Camoufox
-    except ImportError:  # 便于在没有安装 Camoufox 的环境里做语法 / 纯函数自检
-        Camoufox = None
+        # 旧包名兼容
+        from camoufox.sync_api import Camoufox as CamoucatBrowser
+    except ImportError:
+        CamoucatBrowser = None
+
+try:
+    from cloakbrowser import launch as cloak_launch
+except ImportError:
+    cloak_launch = None
+
+try:
+    from seleniumbase import sb_cdp
+    from seleniumbase import SB
+except ImportError:
+    sb_cdp = None
+    SB = None
+
+try:
+    from playwright.sync_api import sync_playwright
+except ImportError:
+    sync_playwright = None
+
+# 读取项目根目录的 .env（已存在于环境变量中的值优先，GitHub Actions secrets 不受影响）
+ENV_FILE = Path(__file__).resolve().parent / ".env"
+if load_dotenv is not None:
+    load_dotenv(ENV_FILE, override=False)
+elif ENV_FILE.exists():
+    print(
+        f"⚠️ 检测到 {ENV_FILE}，但未安装 python-dotenv，无法读取（请执行 pip install python-dotenv）",
+        file=sys.stderr,
+    )
 
 # ==================== 配置项 ====================
 SITE_URL = os.getenv("BOTHOSTING_SITE_URL", "https://bot-hosting.net").rstrip("/")
@@ -88,21 +128,245 @@ ACCOUNT_PASS = os.getenv("BOTHOSTING_PASS", "")
 
 # 无代理可留空 ""
 PROXY_SERVER = os.getenv("PROXY_SERVER", "")
+GOST_BIN = os.getenv("GOST_BIN", "").strip()
 WECHAT_WEBHOOK_KEY = os.getenv("WECHAT_WEBHOOK_KEY", "")
 
-# Camoufox 完全免费，无需 license key。
-# HEADLESS 在 GitHub Actions (Linux) 上建议设为 "virtual"：
-#   - "virtual" : Camoufox 自带虚拟显示（最稳，headless 最不易被识别；依赖 Xvfb，仅 Linux）
-#   - "true"    : 纯 headless
-#   - "false"   : headed（本地有显示器时）
-# 非 Linux 本地环境没有 Xvfb，自动回落到 "true"；也可用环境变量显式覆盖。
-CAMOUFOX_HEADLESS = os.getenv(
-    "HEADLESS", "virtual" if sys.platform.startswith("linux") else "true"
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, str(default)))
+    except Exception:
+        return default
+
+
+# 浏览器引擎：camoucat（默认，原 Camoufox）/ cloak（需 License Key）/ seleniumbase（免 Key 备选）
+BROWSER_ENGINE = os.getenv("BROWSER_ENGINE", "camoucat").strip().lower()
+
+# ===== Camoucat（原 Camoufox）配置 =====
+# 文档：https://github.com/daijro/camoucat
+# README：标准构建在「宿主 OS」上的身份最隐蔽（文字/图形/数学与真实机器一致），
+# 跨 OS 身份会开启 canvas 随机化（读起来像 LibreWolf）并触发 LeakWarning。
+_HOST_OS = (
+    "windows" if sys.platform.startswith("win")
+    else "macos" if sys.platform == "darwin"
+    else "linux"
 )
-# 伪装 OS 指纹。可选: "windows" / "macos" / "linux"。
-CAMOUFOX_OS = os.getenv("CAMOUFOX_OS", "windows")
-# 浏览器语言
-CAMOUFOX_LOCALE = os.getenv("CAMOUFOX_LOCALE", "zh-CN")
+CAMOUCAT_OS = (os.getenv("CAMOUCAT_OS") or _HOST_OS).strip() or _HOST_OS
+_CAMOUCAT_HEADLESS_RAW = os.getenv(
+    "CAMOUCAT_HEADLESS",
+    os.getenv("HEADLESS", "true"),
+).strip().lower()
+if _CAMOUCAT_HEADLESS_RAW in ("0", "false", "no"):
+    CAMOUCAT_HEADLESS = False
+elif _CAMOUCAT_HEADLESS_RAW in ("1", "true", "yes"):
+    CAMOUCAT_HEADLESS = True
+else:
+    # "virtual" / "virtual-gpu"：Linux 私有虚拟显示上的有头浏览器
+    CAMOUCAT_HEADLESS = _CAMOUCAT_HEADLESS_RAW
+# canvas_noise：默认 None（宿主 OS + 未指定 GPU 时保持 stock Firefox，不开启噪声）；
+# 跨 OS 时 Camoucat 会自动开启
+_CAMOUCAT_NOISE_RAW = os.getenv("CAMOUCAT_CANVAS_NOISE", "").strip().lower()
+CAMOUCAT_CANVAS_NOISE = None if _CAMOUCAT_NOISE_RAW == "" else _CAMOUCAT_NOISE_RAW in ("1", "true", "yes")
+# 驱动侧拟人化输入（myuri）：True 或 dict（settings / seed）
+CAMOUCAT_HUMANIZE = os.getenv("CAMOUCAT_HUMANIZE", "true").strip().lower() not in (
+    "0", "false", "no"
+)
+# 关闭 COOP，便于点击 Turnstile 这类跨域 iframe 里的元素
+CAMOUCAT_DISABLE_COOP = os.getenv("CAMOUCAT_DISABLE_COOP", "true").strip().lower() not in (
+    "0", "false", "no"
+)
+# 允许 page.evaluate("mw:...") 在页面世界执行（读取 window.turnstile 等）
+CAMOUCAT_MAIN_WORLD_EVAL = os.getenv("CAMOUCAT_MAIN_WORLD_EVAL", "true").strip().lower() not in (
+    "0", "false", "no"
+)
+# 跨 OS 身份需要 i_know_what_im_doing=True（README：另一个 OS 的身份会提示泄漏风险）
+CAMOUCAT_I_KNOW = os.getenv("CAMOUCAT_I_KNOW", "true").strip().lower() not in (
+    "0", "false", "no"
+)
+# 是否允许按代理出口 IP 自动匹配时区/语言/WebRTC
+CAMOUCAT_GEOIP = os.getenv("CAMOUCAT_GEOIP", "true").strip().lower() not in (
+    "0", "false", "no"
+)
+
+# ===== CloakBrowser 配置 =====
+# 需要免费 License Key：https://cloakbrowser.dev/free （也可写入 .env 的 CLOAKBROWSER_LICENSE_KEY）
+CLOAKBROWSER_LICENSE_KEY = os.getenv("CLOAKBROWSER_LICENSE_KEY", "").strip()
+_HEADLESS_RAW = os.getenv(
+    "BROWSER_HEADLESS", os.getenv("HEADLESS", "false")
+).strip().lower()
+BROWSER_HEADLESS = _HEADLESS_RAW in ("1", "true", "yes", "headless")
+BROWSER_USE_XVFB = os.getenv(
+    "BROWSER_USE_XVFB",
+    "true" if sys.platform.startswith("linux") else "false",
+).strip().lower() not in ("0", "false", "no")
+# 浏览器语言（兼容旧的 CAMOUFOX_LOCALE 配置）
+BROWSER_LOCALE = os.getenv("BROWSER_LOCALE", os.getenv("CAMOUFOX_LOCALE", "zh-CN"))
+BROWSER_TIMEZONE = os.getenv("BROWSER_TIMEZONE", "Asia/Shanghai")
+# CloakBrowser 内置 humanize：拟人化鼠标曲线、键盘节奏、滚动行为
+CLOAK_HUMANIZE = os.getenv("CLOAK_HUMANIZE", "true").strip().lower() not in (
+    "0", "false", "no"
+)
+CLOAK_HUMAN_PRESET = os.getenv("CLOAK_HUMAN_PRESET", "careful").strip() or "careful"
+CLOAK_GEOIP = bool(PROXY_SERVER) and os.getenv(
+    "CLOAK_GEOIP", "true"
+).strip().lower() not in ("0", "false", "no")
+# SeleniumBase 兜底引擎可选的系统 Chrome 路径（需配合住宅代理解决 IP 风控）
+BROWSER_EXECUTABLE = os.getenv("BROWSER_EXECUTABLE", "").strip()
+# SeleniumBase 使用 UC Mode（undetected-chromedriver 断连重连）后再转 CDP
+BROWSER_UC_MODE = os.getenv("BROWSER_UC_MODE", "true").strip().lower() not in (
+    "0", "false", "no"
+)
+# 隔离网络命名空间：NAS/Docker 主机 veth 频繁变动会让 Chrome 把请求判为
+# ERR_NETWORK_CHANGED，开启后在独立 netns（slirp4netns）里运行可避免。
+NETNS_ISOLATE = os.getenv("NETNS_ISOLATE", "auto").strip().lower()
+# 无全局 IPv6 时，把 Cloudflare Turnstile 挑战域名强制解析到 IPv4（否则会 ERR_ADDRESS_UNREACHABLE）
+CLOUDFLARE_IPV4 = os.getenv("CLOUDFLARE_IPV4", "104.18.95.41").strip()
+
+
+def _ipv6_global_available() -> bool:
+    """检查是否存在非 link-local 的全局 IPv6 地址。"""
+    try:
+        with open("/proc/net/if_inet6", "r", encoding="utf-8") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 4 and parts[3] == "00":
+                    return True
+    except Exception:
+        return False
+    return False
+
+
+def _cloudflare_host_resolver_rule() -> str:
+    """无 IPv6 时，强制 *.challenges.cloudflare.com 走 Cloudflare IPv4。"""
+    if _ipv6_global_available() or not CLOUDFLARE_IPV4:
+        return ""
+    return f"--host-resolver-rules=MAP *.challenges.cloudflare.com {CLOUDFLARE_IPV4}"
+
+
+def _reexec_in_isolated_netns() -> None:
+    """在 Linux 上把自身放进独立网络命名空间（unshare -Urn + slirp4netns）运行。
+
+    只在 NETNS_ISOLATE=auto/true 且系统有 unshare/slirp4netns 时启用；
+    子进程通过 BOTHOSTING_IN_NETNS=1 标记，避免递归。
+    """
+    if not sys.platform.startswith("linux"):
+        return
+    if os.getenv("BOTHOSTING_IN_NETNS") == "1":
+        return
+    if NETNS_ISOLATE in ("0", "false", "no"):
+        return
+    unshare = shutil.which("unshare")
+    slirp = shutil.which("slirp4netns")
+    ip_bin = shutil.which("ip")
+    if not (unshare and slirp and ip_bin):
+        if NETNS_ISOLATE in ("1", "true", "yes"):
+            print("⚠️ NETNS_ISOLATE 已开启，但缺少 unshare/slirp4netns/ip，跳过隔离")
+        return
+    import tempfile
+
+    pidfile = os.path.join(tempfile.gettempdir(), f"bothosting_netns_{os.getpid()}.pid")
+    try:
+        if os.path.exists(pidfile):
+            os.remove(pidfile)
+    except Exception:
+        pass
+
+    env = dict(os.environ)
+    env["BOTHOSTING_IN_NETNS"] = "1"
+    inner = (
+        f'echo $$ > "{pidfile}"; {ip_bin} link set lo up 2>/dev/null; '
+        f'sleep 0.2; exec "$@"'
+    )
+    cmd = [unshare, "-Urn", "sh", "-c", inner, "_", sys.executable] + sys.argv
+    print("🛡️ 使用独立网络命名空间（slirp4netns）运行，避免宿主 veth 变动触发 ERR_NETWORK_CHANGED…")
+    child = subprocess.Popen(cmd, env=env)
+    slirp_proc = None
+    try:
+        ns_pid = ""
+        for _ in range(100):
+            if os.path.exists(pidfile):
+                try:
+                    with open(pidfile, "r", encoding="utf-8") as f:
+                        ns_pid = f.read().strip()
+                except Exception:
+                    ns_pid = ""
+                if ns_pid:
+                    break
+            if child.poll() is not None:
+                break
+            time.sleep(0.1)
+        if ns_pid:
+            slirp_proc = subprocess.Popen(
+                [slirp, "--configure", "--mtu=65520", ns_pid, "tap0"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        else:
+            print("⚠️ 未能获取命名空间 PID，继续在当前网络运行")
+        rc = child.wait()
+    finally:
+        if slirp_proc is not None:
+            try:
+                slirp_proc.terminate()
+            except Exception:
+                pass
+        try:
+            if os.path.exists(pidfile):
+                os.remove(pidfile)
+        except Exception:
+            pass
+    sys.exit(rc)
+
+
+def proxy_needs_gost(proxy: str) -> bool:
+    """socks5+wss:// / socks5+ws:// 等 gost 节点串需要先转成本地 SOCKS5 端口。"""
+    return bool(re.match(r"^[a-z0-9+_-]+\+(wss?|tls|mtls|quic)://", (proxy or "").strip(), re.I))
+
+
+def start_gost_proxy(node: str):
+    """用 gost 把节点串转成本地 socks5 端口，返回 (本地代理URL, 进程)。"""
+    gost = GOST_BIN if (GOST_BIN and os.path.isfile(GOST_BIN)) else shutil.which("gost")
+    if not gost:
+        raise RuntimeError("代理需要 gost 转换但未找到 gost，请安装或设置 GOST_BIN")
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    listen = f"socks5://127.0.0.1:{port}"
+    cmd = [gost, "-L", listen, "-F", node]
+    print(f"🌉 启动 gost 本地代理: {listen} -> {node.split('://')[0]}://...")
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    for _ in range(20):
+        time.sleep(0.25)
+        if proc.poll() is not None:
+            out = (proc.stdout.read() if proc.stdout else "")[-1000:]
+            raise RuntimeError(f"gost 启动失败: {out}")
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                print(f"✅ gost 本地 SOCKS5 就绪: {listen}")
+                return f"socks5://127.0.0.1:{port}", proc
+        except OSError:
+            pass
+    proc.terminate()
+    raise RuntimeError("gost 本地端口未能就绪")
+
+
+def stop_gost_proxy(proc) -> None:
+    if proc is None:
+        return
+    try:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+    except Exception:
+        pass
+
+# 人类化输入速度：默认每个字符 80~220ms，并随机出现 0.18~0.45s 的思考停顿
+HUMAN_TYPE_MIN_DELAY = _env_float("HUMAN_TYPE_MIN_DELAY", 0.08)
+HUMAN_TYPE_MAX_DELAY = _env_float("HUMAN_TYPE_MAX_DELAY", 0.22)
+HUMAN_TYPE_PAUSE_RATE = _env_float("HUMAN_TYPE_PAUSE_RATE", 0.10)
+if HUMAN_TYPE_MAX_DELAY < HUMAN_TYPE_MIN_DELAY:
+    HUMAN_TYPE_MAX_DELAY = HUMAN_TYPE_MIN_DELAY
 
 VIDEO_DIR = "./videos"
 SCREENSHOT_DIR = "./screenshots"
@@ -111,6 +375,8 @@ os.makedirs(SCREENSHOT_DIR, exist_ok=True)
 
 # 录屏总开关：ffmpeg 不可用时会自动置 False（避免 Playwright 建 page 时直接崩溃）
 ENABLE_VIDEO = os.getenv("ENABLE_VIDEO", "true").lower() not in ("0", "false", "no")
+# 可选：显式指定支持 x11grab 的 ffmpeg 路径（留空则用系统 ffmpeg）
+VIDEO_FFMPEG = os.getenv("VIDEO_FFMPEG", "").strip()
 
 # 最多处理多少个部署
 MAX_DEPLOYMENTS = int(os.getenv("MAX_DEPLOYMENTS", "10") or "10")
@@ -125,6 +391,9 @@ LOGIN_MAX_ATTEMPTS = int(os.getenv("LOGIN_MAX_ATTEMPTS", "4") or "4")
 
 # 运行过程中捕获到的浏览器原生弹窗文案（如 confirm/alert），用于诊断与通知
 DIALOG_MESSAGES = []
+
+# SeleniumBase 引擎的控制对象（主流程启动后赋值，用于系统级点击 Turnstile）
+SB_CONTROL = None
 
 
 # ==================== 文案匹配（多语言兜底） ====================
@@ -267,6 +536,53 @@ def body_text(page) -> str:
             return page.content()
         except Exception:
             return ""
+
+
+def goto_with_retry(
+    page,
+    url: str,
+    wait_until: str = "domcontentloaded",
+    timeout: int = 60000,
+    attempts: int = 3,
+):
+    """真实 Chrome 首次导航偶发 ERR_NETWORK_CHANGED，失败时短暂等待并重试。"""
+    last_exc = None
+    for attempt in range(1, attempts + 1):
+        try:
+            return page.goto(url, wait_until=wait_until, timeout=timeout)
+        except Exception as e:
+            last_exc = e
+            msg = str(e)
+            retryable = any(
+                x in msg
+                for x in (
+                    "ERR_NETWORK_CHANGED",
+                    "ERR_CONNECTION",
+                    "ERR_TIMED_OUT",
+                    "Timeout",
+                )
+            )
+            if not retryable or attempt >= attempts:
+                raise
+            print(
+                f"  ⚠️ 打开页面失败（第 {attempt}/{attempts} 次）: "
+                f"{msg.splitlines()[0] if msg else e}"
+            )
+            if "ERR_NETWORK_CHANGED" in msg and SB_CONTROL is not None:
+                try:
+                    SB_CONTROL.get(url)
+                    try:
+                        page.wait_for_timeout(500)
+                    except Exception:
+                        pass
+                    return None
+                except Exception as sb_e:
+                    print(f"  ℹ️ SeleniumBase 兜底导航也失败: {sb_e}")
+            try:
+                page.wait_for_timeout(1500)
+            except Exception:
+                time.sleep(1.5)
+    raise last_exc
 
 
 def parse_datetime_utc(value):
@@ -874,7 +1190,7 @@ def capture_billing_button_state(page) -> dict:
 def open_billing_page(page, timeout: int = 30) -> bool:
     print(f"💳 打开 Billing 页面: {BILLING_URL}")
     try:
-        page.goto(BILLING_URL, wait_until="domcontentloaded", timeout=60000)
+        goto_with_retry(page, BILLING_URL)
     except Exception as e:
         print(f"  ⚠️ 打开 Billing 页面异常: {e}")
         return False
@@ -902,163 +1218,345 @@ def collect_billing(page) -> dict:
     }
 
 
-# ==================== 恢复被引用的基础工具（录屏 / 点击特效 / 企微） ====================
-def _playwright_ffmpeg_revision() -> str:
-    """从 pip 版 playwright 自带的 browsers.json 读出它绑定的 ffmpeg 版本号"""
-    try:
-        import playwright as _pw
-
-        browsers_json = os.path.join(
-            os.path.dirname(os.path.abspath(_pw.__file__)),
-            "driver",
-            "package",
-            "browsers.json",
-        )
-        with open(browsers_json, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        for item in data.get("browsers", []):
-            if item.get("name") == "ffmpeg":
-                return str(item.get("revision", ""))
-    except Exception as e:
-        print(f"  ℹ️ 无法读取 playwright ffmpeg 版本号: {e}")
-    return ""
+# ==================== 录屏 / 点击特效 / 企微 ====================
+_VIDEO_PROC = None
+_VIDEO_OUT = os.path.join(VIDEO_DIR, "bothosting-auto.webm")
 
 
-def _ffmpeg_exe_name() -> str:
-    if sys.platform.startswith("win"):
-        return "ffmpeg-win64.exe"
-    if sys.platform == "darwin":
-        return "ffmpeg-mac"
-    return "ffmpeg-linux"
-
-
-def _browsers_base() -> str:
-    """Playwright 浏览器缓存根目录"""
-    if os.getenv("PLAYWRIGHT_BROWSERS_PATH"):
-        return os.environ["PLAYWRIGHT_BROWSERS_PATH"]
-    return os.path.join(
-        os.path.expanduser("~"),
-        "Library/Caches/ms-playwright"
-        if sys.platform == "darwin"
-        else ".cache/ms-playwright",
-    )
-
-
-def _ffmpeg_expected_path() -> str:
-    rev = _playwright_ffmpeg_revision()
-    if not rev:
-        return ""
-    return os.path.join(_browsers_base(), f"ffmpeg-{rev}", _ffmpeg_exe_name())
-
-
-def _ffmpeg_any_installed() -> str:
-    exe = _ffmpeg_exe_name()
-    for d in sorted(glob.glob(os.path.join(_browsers_base(), "ffmpeg-*"))):
-        cand = os.path.join(d, exe)
-        if os.path.isfile(cand):
-            return cand
-    return ""
-
-
-def ensure_playwright_ffmpeg() -> bool:
-    """确保 pip 版 playwright 能拿到它自己那份 ffmpeg，返回是否可用。"""
+def start_x11_video() -> bool:
+    """Linux 下用 ffmpeg x11grab 录制 Xvfb 屏幕（CloakBrowser 为真实 Chromium 窗口）。"""
+    global _VIDEO_PROC
     if not ENABLE_VIDEO:
         print("ℹ️ ENABLE_VIDEO=false，已跳过录屏")
         return False
+    if not sys.platform.startswith("linux"):
+        print("ℹ️ 当前系统不启用 X11 屏幕录屏，已跳过录屏（截图照常生成）")
+        return False
+    display = os.getenv("DISPLAY", "").strip()
+    if not display:
+        print("ℹ️ 未检测到 DISPLAY，跳过录屏（截图照常生成）")
+        return False
+    ffmpeg = VIDEO_FFMPEG if (VIDEO_FFMPEG and os.path.isfile(VIDEO_FFMPEG)) else shutil.which("ffmpeg")
+    if not ffmpeg:
+        print("⚠️ 未找到系统 ffmpeg，跳过录屏（截图照常生成）")
+        return False
+    if not _ffmpeg_has_x11grab(ffmpeg):
+        print("⚠️ 当前 ffmpeg 不支持 x11grab，跳过录屏（截图照常生成）")
+        return False
 
-    expected = _ffmpeg_expected_path()
-    if expected and os.path.isfile(expected):
-        print(f"🎬 录屏 ffmpeg 已就绪: {expected}")
+    width, height = 1920, 1080
+    try:
+        rect = SB_CONTROL.get_screen_rect() if SB_CONTROL is not None else None
+        if rect:
+            width = int(rect.get("width") or width)
+            height = int(rect.get("height") or height)
+    except Exception:
+        pass
+
+    try:
+        if os.path.exists(_VIDEO_OUT):
+            os.remove(_VIDEO_OUT)
+    except Exception:
+        pass
+
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-loglevel",
+        "error",
+        "-f",
+        "x11grab",
+        "-framerate",
+        "15",
+        "-video_size",
+        f"{width}x{height}",
+        "-i",
+        display,
+        "-c:v",
+        "libvpx",
+        "-b:v",
+        "1M",
+        "-an",
+        _VIDEO_OUT,
+    ]
+    try:
+        _VIDEO_PROC = subprocess.Popen(
+            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+        time.sleep(1.0)
+        if _VIDEO_PROC.poll() is not None:
+            print("⚠️ X11 录屏启动失败，继续只截图模式")
+            _VIDEO_PROC = None
+            return False
+        print(f"🎬 已启用 X11 屏幕录屏: {_VIDEO_OUT}")
         return True
+    except Exception as e:
+        print(f"⚠️ X11 录屏启动异常，继续只截图模式: {e}")
+        _VIDEO_PROC = None
+        return False
 
-    print("🎬 未检测到 Playwright ffmpeg，尝试用 pip 版 playwright 安装...")
-    if expected:
-        print(f"   期望路径: {expected}")
+
+def _ffmpeg_has_x11grab(ffmpeg: str) -> bool:
     try:
         r = subprocess.run(
-            [sys.executable, "-m", "playwright", "install", "ffmpeg"],
+            [ffmpeg, "-hide_banner", "-devices"],
             capture_output=True,
             text=True,
-            timeout=300,
+            timeout=10,
         )
-        if r.returncode != 0:
-            tail = ((r.stderr or "") + (r.stdout or "")).strip().splitlines()[-3:]
-            print(f"   ⚠️ 安装返回码 {r.returncode}: {' | '.join(tail)}")
-    except Exception as e:
-        print(f"   ⚠️ 安装 ffmpeg 失败: {e}")
-
-    expected = _ffmpeg_expected_path()
-    if expected and os.path.isfile(expected):
-        print(f"🎬 ffmpeg 安装成功: {expected}")
-        return True
-
-    found = _ffmpeg_any_installed()
-    if found:
-        print(f"🎬 检测到可用 ffmpeg: {found}")
-        return True
-
-    print("⚠️ 仍不可用，自动关闭录屏（主流程照常运行）")
-    return False
+        return "x11grab" in ((r.stdout or "") + (r.stderr or ""))
+    except Exception:
+        return False
 
 
-def _kill_stuck_browser() -> None:
-    """兜底清理残留浏览器进程（按可执行文件名精确匹配，避免误杀自身）。"""
-    if sys.platform.startswith("win"):
-        return
-    for name in ("camoufox", "firefox", "firefox-bin"):
+def stop_x11_video() -> list:
+    """停止 X11 录屏并等待 ffmpeg 写完 webm。"""
+    global _VIDEO_PROC
+    proc = _VIDEO_PROC
+    _VIDEO_PROC = None
+    if proc is None:
+        return []
+    try:
+        proc.send_signal(signal.SIGINT)
         try:
-            subprocess.run(
-                ["pkill", "-x", name], capture_output=True, timeout=10, check=False
+            proc.wait(timeout=15)
+        except Exception:
+            proc.terminate()
+            proc.wait(timeout=10)
+    except Exception as e:
+        print(f"⚠️ 停止录屏异常: {e}")
+    if os.path.isfile(_VIDEO_OUT) and os.path.getsize(_VIDEO_OUT) > 1024:
+        print(f"🎬 运行视频已保存: {_VIDEO_OUT}")
+        return [_VIDEO_OUT]
+    print("ℹ️ 本次未生成视频文件")
+    return []
+
+
+_SESSION_VIDEOS = []
+
+
+@contextmanager
+def cloakbrowser_session(on_dialog=None):
+    """
+    按 BROWSER_ENGINE 启动浏览器并产出 Playwright page：
+    - camoucat（默认，原 Camoufox）：Camoucat 隐身 Firefox（C++ 级指纹伪装 + myuri 拟人化输入）；
+    - cloak：CloakBrowser 隐身 Chromium + humanize 拟人化交互（需 License Key）；
+    - seleniumbase：真实 Chrome + SeleniumBase CDP + 系统级点击 Turnstile（免 Key 备选，建议配合住宅代理）。
+    """
+    global SB_CONTROL, _SESSION_VIDEOS
+    browser = None
+    pw = None
+    sb = None
+    sb_cm = None
+    camoucat_cm = None
+    xvfb_display = None
+    gost_proc = None
+    _SESSION_VIDEOS = []
+    try:
+        use_seleniumbase = BROWSER_ENGINE in ("seleniumbase", "sb", "uc")
+        use_camoucat = BROWSER_ENGINE in ("camoucat", "camoufox", "fox")
+        if use_camoucat:
+            if CamoucatBrowser is None:
+                raise RuntimeError(
+                    "未安装 Camoucat，请先执行 pip install -r requirements.txt"
+                )
+        elif not use_seleniumbase:
+            if cloak_launch is None:
+                raise RuntimeError(
+                    "未安装 CloakBrowser，请先执行 pip install -r requirements.txt"
+                )
+            if not CLOAKBROWSER_LICENSE_KEY:
+                raise RuntimeError(
+                    "缺少 CLOAKBROWSER_LICENSE_KEY：到 https://cloakbrowser.dev/free "
+                    "免费申请后写入 .env；或设 BROWSER_ENGINE=seleniumbase 并配置 PROXY_SERVER 走免 Key 备选引擎"
+                )
+
+        effective_proxy = PROXY_SERVER
+        if effective_proxy and proxy_needs_gost(effective_proxy):
+            effective_proxy, gost_proc = start_gost_proxy(effective_proxy)
+
+        if (
+            BROWSER_USE_XVFB
+            and sys.platform.startswith("linux")
+            and not os.getenv("DISPLAY")
+            and not use_camoucat
+        ):
+            try:
+                from pyvirtualdisplay import Display
+
+                xvfb_display = Display(visible=False, size=(1920, 1080))
+                xvfb_display.start()
+                os.environ["DISPLAY"] = xvfb_display.new_display_var
+                print("🖥️ 已启动 Xvfb 虚拟显示")
+            except Exception as e:
+                print(f"⚠️ 启动 Xvfb 失败（继续尝试）: {e}")
+
+        if use_camoucat:
+            # Camoucat（原 Camoufox）文档：https://github.com/daijro/camoucat
+            # - headless: False / True / "virtual"（Linux 私有 Xvfb）/ "virtual-gpu"
+            # - os: 身份系统；跨 OS 身份需要 i_know_what_im_doing=True
+            # - humanize=True：驱动侧 myuri 拟人化鼠标/键盘/滚动
+            # - disable_coop=True：允许点击跨域 iframe（Turnstile 复选框）
+            # - main_world_eval=True：page.evaluate("mw:...") 可在页面世界读 window.turnstile
+            launch_kwargs = {
+                "headless": CAMOUCAT_HEADLESS,
+                "os": CAMOUCAT_OS,
+                "locale": BROWSER_LOCALE,
+                "humanize": CAMOUCAT_HUMANIZE,
+                "i_know_what_im_doing": CAMOUCAT_I_KNOW,
+                "disable_coop": CAMOUCAT_DISABLE_COOP,
+                "main_world_eval": CAMOUCAT_MAIN_WORLD_EVAL,
+                "geoip": bool(effective_proxy) and CAMOUCAT_GEOIP,
+            }
+            if CAMOUCAT_CANVAS_NOISE is not None:
+                launch_kwargs["canvas_noise"] = CAMOUCAT_CANVAS_NOISE
+            if effective_proxy:
+                launch_kwargs["proxy"] = {"server": effective_proxy}
+            print(
+                f"🚀 启动 Camoucat（隐身 Firefox，os={CAMOUCAT_OS}，locale={BROWSER_LOCALE}，"
+                f"headless={CAMOUCAT_HEADLESS}，humanize={CAMOUCAT_HUMANIZE}，"
+                f"proxy={'已配置' if effective_proxy else '直连'}）..."
             )
+            camoucat_cm = CamoucatBrowser(**launch_kwargs)
+            browser = camoucat_cm.__enter__()
+            context = browser.contexts[0] if browser.contexts else browser.new_context()
+            page = context.pages[0] if context.pages else context.new_page()
+        elif use_seleniumbase:
+            if (SB is None or sb_cdp is None) or sync_playwright is None:
+                raise RuntimeError(
+                    "未安装 SeleniumBase / Playwright，请先执行 pip install -r requirements.txt"
+                )
+            cf_rule = _cloudflare_host_resolver_rule()
+            if cf_rule:
+                print(f"🌐 无全局 IPv6，强制 Cloudflare 挑战域名走 IPv4: {CLOUDFLARE_IPV4}")
+            if BROWSER_UC_MODE:
+                uc_kwargs = {
+                    "uc": True,
+                    "test": True,
+                    "headless": BROWSER_HEADLESS,
+                    "xvfb": BROWSER_USE_XVFB,
+                    "xvfb_metrics": "1920,1080",
+                    "locale_code": "en",
+                }
+                if effective_proxy:
+                    # 保留完整 scheme（如 socks5://127.0.0.1:PORT），否则 Chrome 会把它当成 HTTP 代理
+                    uc_kwargs["proxy"] = effective_proxy
+                if BROWSER_EXECUTABLE:
+                    uc_kwargs["binary_location"] = BROWSER_EXECUTABLE
+                if cf_rule:
+                    uc_kwargs["chromium_arg"] = cf_rule
+                print(
+                    f"🚀 启动 SeleniumBase UC Mode 真实 Chrome（免 Key 备选引擎，"
+                    f"proxy={effective_proxy or '直连'}）..."
+                )
+                sb_cm = SB(**uc_kwargs)
+                sb = sb_cm.__enter__()
+                try:
+                    sb.uc_open_with_reconnect("about:blank", reconnect_time=2)
+                    sb.activate_cdp_mode()
+                    cdp_url = sb.driver._get_cdp_details()[1]
+                except Exception as e:
+                    print(f"⚠️ UC Mode 转 CDP 失败，回退纯 CDP Mode: {e}")
+                    try:
+                        sb_cm.__exit__(*sys.exc_info())
+                    except Exception:
+                        pass
+                    sb_cm = None
+                    sb = None
+                if sb is not None:
+                    SB_CONTROL = sb
+                    pw = sync_playwright().start()
+                    browser = pw.chromium.connect_over_cdp(cdp_url)
+            if browser is None:
+                chrome_kwargs = {
+                    "lang": BROWSER_LOCALE,
+                    "tzone": BROWSER_TIMEZONE,
+                    "headless": BROWSER_HEADLESS,
+                    "xvfb": BROWSER_USE_XVFB,
+                    "xvfb_metrics": "1920,1080",
+                }
+                if effective_proxy:
+                    chrome_kwargs["proxy"] = effective_proxy
+                if BROWSER_EXECUTABLE:
+                    chrome_kwargs["browser_executable_path"] = BROWSER_EXECUTABLE
+                if cf_rule:
+                    chrome_kwargs["browser_args"] = [cf_rule]
+                print(
+                    f"🚀 启动 SeleniumBase CDP 真实 Chrome（免 Key 备选引擎，"
+                    f"proxy={effective_proxy or '直连'}）..."
+                )
+                sb = sb_cdp.Chrome(**chrome_kwargs)
+                SB_CONTROL = sb
+                if pw is None:
+                    pw = sync_playwright().start()
+                browser = pw.chromium.connect_over_cdp(sb.get_rd_url())
+            context = browser.contexts[0] if browser.contexts else browser.new_context()
+            page = context.pages[0] if context.pages else context.new_page()
+        else:
+            launch_kwargs = {
+                "headless": BROWSER_HEADLESS,
+                "locale": BROWSER_LOCALE,
+                "timezone": BROWSER_TIMEZONE,
+                "humanize": CLOAK_HUMANIZE,
+                "human_preset": CLOAK_HUMAN_PRESET,
+                "license_key": CLOAKBROWSER_LICENSE_KEY,
+            }
+            if effective_proxy:
+                launch_kwargs["proxy"] = effective_proxy
+                launch_kwargs["geoip"] = CLOAK_GEOIP
+            cf_rule = _cloudflare_host_resolver_rule()
+            if cf_rule:
+                launch_kwargs["args"] = [cf_rule]
+            print(
+                f"🚀 启动 CloakBrowser（隐身 Chromium，locale={BROWSER_LOCALE}，"
+                f"headless={BROWSER_HEADLESS}，humanize={CLOAK_HUMANIZE}/{CLOAK_HUMAN_PRESET}）..."
+            )
+            browser = cloak_launch(**launch_kwargs)
+            context = browser.contexts[0] if browser.contexts else browser.new_context()
+            page = context.pages[0] if context.pages else context.new_page()
+        if on_dialog is not None:
+            page.on("dialog", on_dialog)
+        try:
+            context.add_init_script(INIT_CANVAS_RIPPLE_JS)
         except Exception:
             pass
 
-
-def create_context(browser, base_kwargs: dict, video_ok: bool):
-    """创建浏览上下文；录屏失败时自动重试一次（关闭录屏）。"""
-    if not video_ok:
-        print("ℹ️ 录屏已关闭（无可用 ffmpeg），截图照常生成")
-        return browser.new_context(**base_kwargs), False
-
-    kwargs = dict(base_kwargs)
-    kwargs["record_video_dir"] = VIDEO_DIR
-    kwargs["record_video_size"] = {"width": 1280, "height": 720}
-    print("🎬 已启用操作录屏")
-    try:
-        return browser.new_context(**kwargs), True
-    except Exception as e:
-        msg = str(e)
-        print(
-            f"⚠️ 启用录屏失败，自动降级为只截图模式：{msg.splitlines()[0] if msg else e}"
-        )
-        if "ffmpeg" in msg.lower() or "executable" in msg.lower():
-            print("   ↳ 原因：Playwright 找不到它自己的 ffmpeg（npx 装的版本对不上）")
-        _kill_stuck_browser()
-        return browser.new_context(**base_kwargs), False
-
-
-def finalize_video(run_start_ts: float = None) -> list:
-    """把本次运行最新生成的 .webm 重命名为固定文件名 bothosting-auto.webm。"""
-    files = [p for p in glob.glob(os.path.join(VIDEO_DIR, "*.webm")) if os.path.isfile(p)]
-    if not files:
-        return []
-    if run_start_ts is not None:
-        recent = [p for p in files if os.path.getmtime(p) >= run_start_ts - 3]
-        if recent:
-            files = recent
-    files.sort(key=os.path.getmtime)
-    src = files[-1]
-    dst = os.path.join(VIDEO_DIR, "bothosting-auto.webm")
-    try:
-        if os.path.abspath(src) != os.path.abspath(dst):
-            if os.path.exists(dst):
-                os.remove(dst)
-            os.rename(src, dst)
-        print(f"🎬 运行视频已保存: {dst}")
-        return [dst]
-    except Exception as e:
-        print(f"⚠️ 重命名录屏失败，保留原文件: {src} ({e})")
-        return [src]
+        video_ok = start_x11_video()
+        yield page, video_ok
+    finally:
+        _SESSION_VIDEOS = stop_x11_video()
+        try:
+            if browser is not None:
+                browser.close()
+        except Exception:
+            pass
+        if camoucat_cm is not None:
+            try:
+                camoucat_cm.__exit__(*sys.exc_info())
+            except Exception:
+                pass
+        try:
+            if xvfb_display is not None:
+                xvfb_display.stop()
+        except Exception:
+            pass
+        try:
+            if pw is not None:
+                pw.stop()
+        except Exception:
+            pass
+        try:
+            if sb is not None:
+                sb.quit()
+        except Exception:
+            pass
+        if sb_cm is not None:
+            try:
+                sb_cm.__exit__(*sys.exc_info())
+            except Exception:
+                pass
+        stop_gost_proxy(gost_proc)
+        SB_CONTROL = None
 
 
 # ==================== Canvas 全局最顶层点击高亮特效 ====================
@@ -1146,7 +1644,7 @@ def _bezier_points(p0, p1, p2, p3, n: int):
 
 
 def human_mouse_move(page, x: float, y: float):
-    """用带随机控制点的三次贝塞尔曲线移动鼠标（Camoufox 是 Firefox，没有 CDP）。"""
+    """用带随机控制点的三次贝塞尔曲线移动鼠标。"""
     key = id(page)
     vw, vh = _viewport_size(page)
     start = _MOUSE_POS.get(key)
@@ -1224,20 +1722,25 @@ def visual_click_locator(page, locator) -> bool:
             return False
 
 
-def human_type_text(page, text: str, min_delay: float = 0.045, max_delay: float = 0.13):
-    """逐字符输入，带随机击键间隔和偶尔的短暂停顿。"""
+def human_type_text(page, text: str, min_delay: float = None, max_delay: float = None):
+    """逐字符输入，带随机击键间隔和偶尔的思考停顿；默认速度偏慢，避免表单填写过快。"""
+    min_delay = HUMAN_TYPE_MIN_DELAY if min_delay is None else min_delay
+    max_delay = HUMAN_TYPE_MAX_DELAY if max_delay is None else max_delay
     for ch in text:
         page.keyboard.type(ch)
         time.sleep(random.uniform(min_delay, max_delay))
-        if random.random() < 0.08:
-            time.sleep(random.uniform(0.15, 0.38))
+        # 空格、@、点、横线等位置偶尔多停一下，更接近真实输入节奏
+        if ch in " @._-":
+            time.sleep(random.uniform(0.08, 0.22))
+        if random.random() < HUMAN_TYPE_PAUSE_RATE:
+            time.sleep(random.uniform(0.18, 0.45))
 
 
 def human_fill(page, locator, text: str) -> bool:
     """用真实鼠标聚焦 + 键盘逐字输入；失败时才回退到 fill。"""
     if not visual_click_locator(page, locator):
         return False
-    _human_pause(0.08, 0.18)
+    _human_pause(0.18, 0.42)
     mod = "Meta" if sys.platform == "darwin" else "Control"
     try:
         page.keyboard.press(f"{mod}+A")
@@ -1245,7 +1748,7 @@ def human_fill(page, locator, text: str) -> bool:
         page.keyboard.press("Backspace")
     except Exception:
         pass
-    _human_pause(0.06, 0.16)
+    _human_pause(0.12, 0.28)
     try:
         human_type_text(page, text)
     except Exception as e:
@@ -1258,7 +1761,7 @@ def human_fill(page, locator, text: str) -> bool:
             locator.fill(text)
     except Exception:
         pass
-    _human_pause(0.12, 0.3)
+    _human_pause(0.22, 0.55)
     return True
 
 
@@ -1353,17 +1856,24 @@ def _turnstile_inputs(page, scope: str = "") -> list:
 
 def _turnstile_global_response(page) -> str:
     """兜底：直接向页面上的 turnstile 实例查询 response token。"""
+    expr = """() => {
+        try {
+            if (window.turnstile && typeof window.turnstile.getResponse === 'function') {
+                return window.turnstile.getResponse() || '';
+            }
+        } catch (e) {}
+        return '';
+    }"""
+    if BROWSER_ENGINE in ("camoucat", "camoufox", "fox") and CAMOUCAT_MAIN_WORLD_EVAL:
+        # Camoucat 的 page.evaluate 默认跑在隔离世界，看不到页面自己的 window.turnstile；
+        # 用 "mw:" 前缀在页面世界执行（需要 launch 时 main_world_eval=True）。
+        try:
+            val = page.evaluate("mw:" + expr)
+            return str(val or "")
+        except Exception:
+            pass
     try:
-        val = page.evaluate(
-            """() => {
-                try {
-                    if (window.turnstile && typeof window.turnstile.getResponse === 'function') {
-                        return window.turnstile.getResponse() || '';
-                    }
-                } catch (e) {}
-                return '';
-            }"""
-        )
+        val = page.evaluate(expr)
         return str(val or "")
     except Exception:
         return ""
@@ -1409,14 +1919,28 @@ def ensure_turnstile_passed(page, timeout: int = 60, scope: str = "") -> bool:
     click_attempt = {}
     last_debug = 0.0
     feedback_count = 0
+    last_token = ""
+    token_seen_at = 0.0
     started_at = time.time()
     click_positions = [{"x": 30, "y": 32}, {"x": 45, "y": 32}, {"x": 60, "y": 32}]
 
     while time.time() < deadline:
         # 1) 检查目标范围内的隐藏 input token
-        if get_turnstile_token(page, scope):
-            print("  🎉 Turnstile 验证通过（Token 已生成）")
-            return True
+        token = get_turnstile_token(page, scope)
+        if token:
+            now = time.time()
+            if token != last_token:
+                last_token = token
+                token_seen_at = now
+                print("  ℹ️ Turnstile 已生成 Token，等待验证稳定…")
+            elif now - token_seen_at >= 1.5:
+                print("  🎉 Turnstile 验证通过（Token 已稳定）")
+                return True
+            time.sleep(0.4)
+            continue
+        else:
+            last_token = ""
+            token_seen_at = 0.0
 
         # 2) 找到对应的 Turnstile frame（按 widget id 精确匹配；跳过其它 iframe）
         widget_ids = turnstile_widget_ids(page, scope)
@@ -1431,7 +1955,17 @@ def ensure_turnstile_passed(page, timeout: int = 60, scope: str = "") -> bool:
                 if name.endswith("-fr"):
                     continue
                 if widget_ids:
-                    if any(w and (w == name or w in url) for w in widget_ids):
+                    matched = False
+                    for w in widget_ids:
+                        if not w:
+                            continue
+                        # UC 模式下 frame.name 可能为空，且 iframe URL 里只有 widget id 的短后缀
+                        # （如 cf-chl-widget-p0388 -> URL 含 .../rch/p0388/0x4AAAA...）
+                        short = w[len("cf-chl-widget-"):] if w.startswith("cf-chl-widget-") else w
+                        if w == name or w in url or (short and short in url):
+                            matched = True
+                            break
+                    if matched:
                         cf_frames.append(f)
                 elif "turnstile" in url or "cf-chl" in url or name.startswith("cf-chl"):
                     cf_frames.append(f)
@@ -1448,6 +1982,17 @@ def ensure_turnstile_passed(page, timeout: int = 60, scope: str = "") -> bool:
             feedback_count = feedback_count + 1 if fb else 0
             if feedback_count >= 2:
                 print("  ⚠️ 检测到 Turnstile 失败反馈报告（Feedback），结束本轮验证")
+                return False
+        except Exception:
+            pass
+
+        # Turnstile iframe 加载失败（网络切换 / chrome-error）时快速返回，让上层刷新重试
+        try:
+            if any(
+                (getattr(f, "url", "") or "").startswith("chrome-error://")
+                for f in page.frames
+            ):
+                print("  ⚠️ Turnstile iframe 加载失败（网络错误），结束本轮验证")
                 return False
         except Exception:
             pass
@@ -1526,9 +2071,7 @@ def ensure_turnstile_passed(page, timeout: int = 60, scope: str = "") -> bool:
                             except Exception:
                                 pass
                         time.sleep(0.3)
-                        if get_turnstile_token(page, scope):
-                            print("  🎉 Turnstile 验证通过（Token 已生成）")
-                            return True
+                        # 下一轮循环会检查 token 是否稳定后再放行
                 except Exception as e:
                     print(f"  ℹ️ Turnstile 点击尝试失败: {e}")
             last_click[key] = time.time()
@@ -1669,9 +2212,14 @@ def login(page, login_attempt: int = 1) -> tuple:
         page.context.clear_cookies()
     except Exception:
         pass
+    try:
+        if SB_CONTROL is not None:
+            SB_CONTROL.clear_cookies()
+    except Exception:
+        pass
 
     try:
-        page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=60000)
+        goto_with_retry(page, LOGIN_URL)
     except Exception as e:
         print(f"❌ 打开登录页异常: {e}")
         if login_attempt < LOGIN_MAX_ATTEMPTS:
@@ -1692,7 +2240,7 @@ def login(page, login_attempt: int = 1) -> tuple:
 
     email_input = page.locator("#email").first
     human_fill(page, email_input, ACCOUNT_USER)
-    _human_pause(0.15, 0.35)
+    _human_pause(0.25, 0.55)
 
     email_form = page.locator("form:has(#email)").first
     email_btn = email_form.locator('button[type="submit"]').first
@@ -1723,7 +2271,7 @@ def login(page, login_attempt: int = 1) -> tuple:
     shot(page, f"02_password_step{suffix}")
 
     human_fill(page, pwd, ACCOUNT_PASS)
-    _human_pause(0.15, 0.4)
+    _human_pause(0.25, 0.6)
 
     scope = "form:has(#ea-password)"
     signin_form = page.locator(scope).first
@@ -2113,7 +2661,7 @@ def handle_renewal(
         # 等页面数据刷新，再读取最新到期时间
         page.wait_for_timeout(2500)
         try:
-            page.goto(DASHBOARD_URL, wait_until="domcontentloaded", timeout=60000)
+            goto_with_retry(page, DASHBOARD_URL)
             wait_dashboard_ready(page, timeout=45)
         except Exception as e:
             print(f"  ⚠️ 续期后刷新 Dashboard 异常: {e}")
@@ -2366,7 +2914,7 @@ def open_deployment_detail(page, dep: dict) -> bool:
 
     print(f"  ➡️ 打开部署详情页: {url}")
     try:
-        page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        goto_with_retry(page, url)
     except Exception as e:
         print(f"  ⚠️ 打开详情页异常: {e}")
         return False
@@ -2727,7 +3275,15 @@ def _start_watchdog() -> threading.Timer:
 
     def _boom():
         print(f"\n⏰ 看门狗触发：脚本运行超过 {WATCHDOG_SECONDS}s，强制中止！", flush=True)
-        _kill_stuck_browser()
+        try:
+            if SB_CONTROL is not None:
+                SB_CONTROL.quit()
+        except Exception:
+            pass
+        try:
+            stop_x11_video()
+        except Exception:
+            pass
         try:
             send_wechat(
                 f"❌ Bot-Hosting 自动巡检脚本超时中止\n\n运行超过 {WATCHDOG_SECONDS}s 仍无结果。\n"
@@ -2758,35 +3314,33 @@ def main():
         send_wechat(f"{msg}\n⏰ 北京时间：{beijing_now}")
         sys.exit(2)
 
-    if Camoufox is None:
-        msg = "❌ 未安装 Camoufox，请先 pip install -r requirements.txt"
+    _use_seleniumbase = BROWSER_ENGINE in ("seleniumbase", "sb", "uc")
+    _use_camoucat = BROWSER_ENGINE in ("camoucat", "camoufox", "fox")
+    if _use_camoucat:
+        if CamoucatBrowser is None:
+            msg = "❌ 未安装 Camoucat，请先 pip install -r requirements.txt"
+            print(msg)
+            send_wechat(f"{msg}\n⏰ 北京时间：{beijing_now}")
+            sys.exit(2)
+    elif not _use_seleniumbase:
+        if cloak_launch is None:
+            msg = "❌ 未安装 CloakBrowser，请先 pip install -r requirements.txt"
+            print(msg)
+            send_wechat(f"{msg}\n⏰ 北京时间：{beijing_now}")
+            sys.exit(2)
+        if not CLOAKBROWSER_LICENSE_KEY:
+            msg = (
+                "❌ 未配置 CLOAKBROWSER_LICENSE_KEY：请到 https://cloakbrowser.dev/free "
+                "免费申请后写入 .env；或设 BROWSER_ENGINE=seleniumbase 并配置 PROXY_SERVER 使用免 Key 备选引擎"
+            )
+            print(msg)
+            send_wechat(f"{msg}\n⏰ 北京时间：{beijing_now}")
+            sys.exit(2)
+    elif _use_seleniumbase and (sb_cdp is None or sync_playwright is None):
+        msg = "❌ SeleniumBase 备选引擎缺少依赖，请先 pip install -r requirements.txt"
         print(msg)
         send_wechat(f"{msg}\n⏰ 北京时间：{beijing_now}")
         sys.exit(2)
-
-    # 解析 Camoufox 的 headless 取值
-    if CAMOUFOX_HEADLESS.lower() == "false":
-        headless_opt: object = False
-    elif CAMOUFOX_HEADLESS.lower() == "true":
-        headless_opt = True
-    else:
-        headless_opt = CAMOUFOX_HEADLESS  # 例如 "virtual"
-
-    launch_kwargs = {
-        "headless": headless_opt,
-        "humanize": True,
-        "os": CAMOUFOX_OS,
-        "locale": CAMOUFOX_LOCALE,
-        "geoip": bool(PROXY_SERVER),
-        "canvas_noise": True,
-        "i_know_what_im_doing": True,
-    }
-    launch_kwargs["firefox_user_prefs"] = {
-        "intl.locale.requested": CAMOUFOX_LOCALE,
-        "intl.accept_languages": f"{CAMOUFOX_LOCALE},{CAMOUFOX_LOCALE.split('-')[0]}",
-    }
-    if PROXY_SERVER:
-        launch_kwargs["proxy"] = {"server": PROXY_SERVER}
 
     result = {
         "login": {"ok": False, "error": ""},
@@ -2798,6 +3352,7 @@ def main():
     page = None
     video_ok = False
     fatal_exc = None
+    videos = []
 
     def _on_dialog(dialog):
         try:
@@ -2808,24 +3363,7 @@ def main():
             pass
 
     try:
-        video_ok = ensure_playwright_ffmpeg()
-        with Camoufox(**launch_kwargs) as browser:
-            context, video_ok = create_context(
-                browser,
-                {
-                    "viewport": {"width": 1920, "height": 1080},
-                    "locale": CAMOUFOX_LOCALE,
-                    "extra_http_headers": {
-                        "Accept-Language": f"{CAMOUFOX_LOCALE},"
-                        f"{CAMOUFOX_LOCALE.split('-')[0]};q=0.9"
-                    },
-                },
-                video_ok,
-            )
-            context.add_init_script(INIT_CANVAS_RIPPLE_JS)
-            page = context.new_page()
-            page.on("dialog", _on_dialog)
-
+        with cloakbrowser_session(_on_dialog) as (page, video_ok):
             # 1) 登录
             login_ok, login_err = login(page)
             result["login"] = {"ok": login_ok, "error": login_err}
@@ -2837,7 +3375,7 @@ def main():
                 # 2) 进入 Dashboard
                 print(f"📊 打开控制台: {DASHBOARD_URL}")
                 try:
-                    page.goto(DASHBOARD_URL, wait_until="domcontentloaded", timeout=60000)
+                    goto_with_retry(page, DASHBOARD_URL)
                 except Exception as e:
                     print(f"⚠️ 打开控制台异常: {e}")
                     result["errors"].append(f"打开控制台异常: {e}")
@@ -2960,7 +3498,7 @@ def main():
                     # 回到 Dashboard 并重新收集部署列表
                     if billing_attempted or renewal.get("success"):
                         try:
-                            page.goto(DASHBOARD_URL, wait_until="domcontentloaded", timeout=60000)
+                            goto_with_retry(page, DASHBOARD_URL)
                             wait_dashboard_ready(page, timeout=60)
                         except Exception as e:
                             print(f"  ⚠️ 续期后回到 Dashboard 异常: {e}")
@@ -3032,7 +3570,7 @@ def main():
                         # 回到 Dashboard，准备处理下一个
                         if idx < min(len(deps), MAX_DEPLOYMENTS):
                             try:
-                                page.goto(DASHBOARD_URL, wait_until="domcontentloaded", timeout=60000)
+                                goto_with_retry(page, DASHBOARD_URL)
                                 wait_dashboard_ready(page, timeout=45)
                             except Exception as e:
                                 print(f"  ⚠️ 返回 Dashboard 异常: {e}")
@@ -3050,7 +3588,7 @@ def main():
         if page is not None:
             shot(page, "99_fatal_error")
     finally:
-        _kill_stuck_browser()
+        pass
 
     # 统一生成消息、保存文件并发送
     now_str = get_beijing_time_str()
@@ -3059,7 +3597,7 @@ def main():
     save_result_files(result, message)
     send_wechat(message)
 
-    videos = finalize_video(run_start_ts)
+    videos = _SESSION_VIDEOS
     if videos:
         for v in videos:
             print(f"🎬 运行视频已生成: {v}")
@@ -3089,15 +3627,27 @@ if __name__ == "__main__":
     if "--check-ffmpeg" in sys.argv:
         print("=" * 60)
         print(f"Python: {sys.version.split()[0]}  Platform: {sys.platform}")
-        print(f"缓存存放目录: {_browsers_base()}")
-        print(f"期望 ffmpeg 版本号: {_playwright_ffmpeg_revision() or '(读取失败)'}")
-        print(f"期望 ffmpeg 路径: {_ffmpeg_expected_path() or '(未知)'}")
-        print(f"已存在的 ffmpeg 目录: {glob.glob(os.path.join(_browsers_base(), 'ffmpeg-*'))}")
-        print(f"扫描到的可执行文件: {_ffmpeg_any_installed() or '(无)'}")
-        ok = ensure_playwright_ffmpeg()
+        ffmpeg = VIDEO_FFMPEG if (VIDEO_FFMPEG and os.path.isfile(VIDEO_FFMPEG)) else shutil.which("ffmpeg")
+        xvfb = shutil.which("Xvfb") or shutil.which("xvfb-run")
+        print(f"系统 ffmpeg: {ffmpeg or '(未找到)'}")
+        print(f"ffmpeg x11grab 支持: {_ffmpeg_has_x11grab(ffmpeg) if ffmpeg else False}")
+        print(f"Xvfb: {xvfb or '(未找到)'}")
+        print(f"ENABLE_VIDEO: {ENABLE_VIDEO}")
+        if not ENABLE_VIDEO:
+            ok = False
+        elif sys.platform.startswith("linux"):
+            ok = bool(ffmpeg and xvfb and _ffmpeg_has_x11grab(ffmpeg))
+        else:
+            ok = False
         print("=" * 60)
-        print("✅ 录屏可用" if ok else "⚠️ 录屏不可用（脚本会自动降级为只截图）")
+        if ok:
+            print("✅ 录屏可用（Linux X11/Xvfb + 系统 ffmpeg）")
+        elif not ENABLE_VIDEO:
+            print("ℹ️ ENABLE_VIDEO=false，已关闭录屏")
+        else:
+            print("⚠️ 录屏不可用（脚本会自动降级为只截图）")
         sys.exit(0 if ok else 1)
 
+    _reexec_in_isolated_netns()
     _start_watchdog()
     main()

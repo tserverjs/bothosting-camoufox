@@ -1,4 +1,4 @@
-name: 🖥️ Bot-Hosting 自动续期与部署巡检（Camoufox）
+name: 🖥️ Bot-Hosting 自动续期与部署巡检（Camoucat）
 
 on:
   schedule:
@@ -31,15 +31,15 @@ jobs:
       - name: 🐍 Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.12'   # Camoufox 0.5.10+ 要求 Python 3.11+
+          python-version: '3.12'
 
       - name: 📦 安装系统依赖（中文字体 + 中文 locale）
         run: |
           sudo apt-get update -o Acquire::Retries=3
-          # fonts-*: 中文字体；xvfb + util-linux(setpriv): Camoufox headless="virtual" 运行需要
+          # fonts-*: 中文字体；xvfb: Linux 无桌面时运行有头 Chrome
           sudo apt-get install -y --no-install-recommends \
             fonts-wqy-zenhei fonts-wqy-microhei locales \
-            xvfb util-linux
+            xvfb
           sudo sed -i 's/^# *\(zh_CN.UTF-8 UTF-8\)/\1/' /etc/locale.gen || true
           sudo locale-gen zh_CN.UTF-8 || echo "::warning title=locale-gen::中文 locale 生成失败，浏览器 UI 可能仍为英文（不影响 navigator.language=zh-CN）"
           echo "✅ 已安装中文字体并生成 zh_CN.UTF-8 locale"
@@ -51,37 +51,16 @@ jobs:
           echo "--- 可用 locale ---"
           locale -a | grep -i zh || echo "（未生成 zh locale，浏览器 UI 语言可能回落 en-US）"
 
-      - name: 📦 安装 Python 依赖 + Firefox 运行库 + 预下载 Camoufox
-        env:
-          # camoufox fetch 会调 GitHub API 查 release，不认证会被限流（403 rate limit exceeded）
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: 📦 安装 Python 依赖 + 下载 Camoucat 隐身浏览器
         run: |
           pip install --upgrade pip
-          # requirements.txt 不固定 Camoufox 版本，这里升级安装以获取最新版
           pip install --upgrade -r requirements.txt
+          python -m camoucat fetch || echo "::warning title=Camoucat::camoucat fetch 失败，首次启动时会自动下载"
 
-          # 下载隐身 Firefox 内核 + GeoIP 数据库 + fpgen 指纹模型；限流时重试
-          ok=0
-          for attempt in 1 2 3 4 5; do
-            if python -m camoufox fetch; then ok=1; break; fi
-            echo "::warning title=camoufox fetch::第 ${attempt} 次失败，10s 后重试"
-            sleep 10
-          done
-          if [ "$ok" != "1" ]; then
-            echo "::error title=camoufox fetch::内核下载失败（多为 GitHub API 限流），请稍后重跑"
-            exit 1
-          fi
-
-          # Camoufox 基于 Firefox，装齐 Firefox 所需系统运行库
-          sudo -E "$(which python)" -m playwright install-deps firefox \
-            || echo "::warning title=Firefox 运行库::install-deps 失败，继续尝试运行（多数库在 ubuntu-latest 上已预装）"
-
-      - name: 🎬 安装 Playwright 录屏 ffmpeg（必须与 pip 版 playwright 版本匹配）
+      - name: 🎬 检查系统 ffmpeg 与 Xvfb（用于录屏）
         run: |
-          # 注意：必须用 `python -m playwright`，不要用 npm/npx 版 playwright，
-          # 否则 ffmpeg 版本目录对不上，脚本会找不到自己的 ffmpeg。
-          python -m playwright install ffmpeg
-          python bothosting-auto.py --check-ffmpeg || echo "::warning title=录屏不可用::未找到 Playwright ffmpeg，本次不生成操作视频（截图与巡检流程不受影响）"
+          ffmpeg -version | head -1 || echo "::warning title=录屏不可用::未找到系统 ffmpeg，本次不生成操作视频（截图与巡检流程不受影响）"
+          python bothosting-auto.py --check-ffmpeg || echo "::warning title=录屏不可用::录屏环境不完整，本次不生成操作视频（截图与巡检流程不受影响）"
 
       - name: 🌐 启动 GOST 代理隧道（支持失败自动降级直连）
         id: proxy_setup
@@ -132,15 +111,21 @@ jobs:
           fi
           exit 0
 
-      - name: 🔄 运行 Bot-Hosting 自动续期与部署巡检脚本（Camoufox headless=virtual）
+      - name: 🔄 运行 Bot-Hosting 自动续期与部署巡检脚本（Camoucat）
         env:
+          BROWSER_ENGINE: "camoucat"
+          CAMOUCAT_OS: ${{ vars.CAMOUCAT_OS || 'linux' }}
+          CAMOUCAT_HEADLESS: "true"
+          CAMOUCAT_HUMANIZE: "true"
+          CAMOUCAT_DISABLE_COOP: "true"
+          CAMOUCAT_MAIN_WORLD_EVAL: "true"
+          CAMOUCAT_I_KNOW: "true"
+          CAMOUCAT_GEOIP: "true"
           BOTHOSTING_USER: ${{ secrets.BOTHOSTING_USER }}
           BOTHOSTING_PASS: ${{ secrets.BOTHOSTING_PASS }}
           WECHAT_WEBHOOK_KEY: ${{ secrets.WECHAT_WEBHOOK_KEY }}
-          # Camoufox 完全免费，无需 license key
-          HEADLESS: "virtual"     # Camoufox 自带虚拟显示，无需 xvfb；最不易被识别
-          CAMOUFOX_OS: "windows"  # 伪装 Windows 指纹
-          CAMOUFOX_LOCALE: ${{ vars.CAMOUFOX_LOCALE || 'zh-CN' }}
+          BROWSER_LOCALE: ${{ vars.BROWSER_LOCALE || vars.CAMOUFOX_LOCALE || 'zh-CN' }}
+          BROWSER_TIMEZONE: "Asia/Shanghai"
           # 录屏开关：仓库变量 ENABLE_VIDEO=false 可彻底关闭（脚本内也有 ffmpeg 缺失自动降级）
           ENABLE_VIDEO: ${{ vars.ENABLE_VIDEO || 'true' }}
           # 硬超时保护：超时自动中止并推送企微告警
@@ -152,7 +137,7 @@ jobs:
         run: |
           echo "⏰ 当前运行时间（北京时间）：$(date)"
           echo "🌐 代理配置状态: ${PROXY_SERVER:-直连}"
-          echo "🀄 浏览器语言: ${CAMOUFOX_LOCALE}"
+          echo "🀄 浏览器语言: ${BROWSER_LOCALE}"
           echo "🎬 录屏开关: ${ENABLE_VIDEO}  看门狗: ${WATCHDOG_SECONDS}s"
           python bothosting-auto.py
 
